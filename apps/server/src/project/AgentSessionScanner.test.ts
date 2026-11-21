@@ -2464,6 +2464,61 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
+    it.effect("later imports find sessions written after an earlier import", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-new-session-claude-");
+        const codexHomePath = yield* makeTempDir("t3code-new-session-codex-");
+        const workspace = yield* makeTempDir("t3code-new-session-workspace-");
+        const writeSession = (sessionId: string) =>
+          writeTranscript({
+            filePath: path.join(claudeHomePath, "projects", "p", `${sessionId}.jsonl`),
+            contents: `${encodeTranscriptRecord({
+              type: "user",
+              cwd: workspace,
+              sessionId,
+              timestamp: "2026-08-23T12:00:00.000Z",
+              message: { role: "user", content: `Prompt ${sessionId}` },
+            })}\n`,
+            mtimeMs: nowMs - 60_000,
+          });
+        const first = "00000000-0000-4000-8000-000000000001";
+        const second = "00000000-0000-4000-8000-000000000002";
+        yield* writeSession(first);
+
+        const completed: Array<AgentSessionImportSource> = [];
+        const importable = Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          const outcomes = yield* scanner
+            .recentThreads(workspace, completed)
+            .pipe(Stream.runCollect);
+          return Array.from(outcomes).flatMap((outcome) =>
+            outcome._tag === "Importable" ? [outcome.source] : [],
+          );
+        });
+        const imported = yield* Effect.gen(function* () {
+          completed.push(...(yield* importable));
+          yield* writeSession(second);
+          // The auto-sync worker imports once a minute.
+          yield* TestClock.adjust("1 minute");
+          return yield* importable;
+        }).pipe(
+          Effect.provide(
+            layerScannerTest({
+              claudeHomePath,
+              codexHomePath,
+              importedTranscripts: { cwd: workspace, sources: completed },
+            }),
+          ),
+        );
+
+        expect(completed.map((source) => source.providerSessionId)).toEqual([first]);
+        expect(imported.map((source) => source.providerSessionId)).toEqual([second]);
+      }),
+    );
+
     it.effect("lists projects whose transcripts sit behind already-imported ones", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;

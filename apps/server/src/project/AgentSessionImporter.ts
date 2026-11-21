@@ -26,10 +26,13 @@ import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -39,6 +42,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
+import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -46,6 +50,12 @@ import * as ProjectService from "./ProjectService.ts";
 const isProjectionStoreThreadNotFoundError = Schema.is(
   ProjectionStore.ProjectionStoreThreadNotFoundError,
 );
+
+const importedTranscriptsOf = (runtime: { readonly runtimePayload: unknown }) =>
+  AgentSessionScanner.decodeImportedTranscriptPayload(runtime.runtimePayload).pipe(
+    Option.flatMapNullishOr((payload) => payload.importedTranscripts),
+    Option.getOrElse(() => []),
+  );
 
 const IMPORT_EVENT_PREFIX = "agent-session-import:v2";
 const CLAUDE_SESSION_ID_PATTERN =
@@ -241,6 +251,29 @@ const make = Effect.gen(function* () {
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
+  // The auto-sync worker and manual imports would otherwise race to create the same threads.
+  const importLock = yield* Semaphore.make(1);
+  // Every import reads each imported thread's project; threads keep their project, and a stale
+  // entry only makes an import re-check or skip that thread.
+  const projectByThread = new Map<ThreadId, ProjectId | null>();
+  const threadProject = (threadId: ThreadId) => {
+    const known = projectByThread.get(threadId);
+    if (known !== undefined) return Effect.succeed(known);
+    return orchestrator.getThreadRecords(threadId, []).pipe(
+      Effect.map(({ thread }): ProjectId | null => thread.projectId),
+      Effect.catch((cause) =>
+        isProjectionStoreThreadNotFoundError(cause.cause)
+          ? Effect.succeed(null)
+          : Effect.fail(new AgentSessionScanError({ operation: "read-projects", cause })),
+      ),
+      Effect.tap((projectId) => Effect.sync(() => projectByThread.set(threadId, projectId))),
+    );
+  };
+  const listRuntimes = runtimes
+    .list()
+    .pipe(
+      Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-projects", cause })),
+    );
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
   ) {
@@ -276,26 +309,13 @@ const make = Effect.gen(function* () {
               return isRuntimeModeAbove(mode, ceiling) ? ceiling : mode;
             }),
           );
-    const runtimeRows = yield* runtimes
-      .list()
-      .pipe(
-        Effect.mapError(
-          (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
-        ),
-      );
+    const runtimeRows = yield* listRuntimes;
     // The thread's project owns its transcripts: a linked worktree import records the worktree as cwd.
     const completedSources = (yield* Effect.forEach(runtimeRows, (runtime) => {
-      const imported = AgentSessionScanner.decodeImportedTranscriptPayload(
-        runtime.runtimePayload,
-      ).pipe(Option.flatMapNullishOr((payload) => payload.importedTranscripts));
-      if (Option.isNone(imported) || imported.value.length === 0) return Effect.succeed([]);
-      return orchestrator.getThreadRecords(runtime.threadId, []).pipe(
-        Effect.map(({ thread }) => (thread.projectId === input.projectId ? imported.value : [])),
-        Effect.catch((cause) =>
-          isProjectionStoreThreadNotFoundError(cause.cause)
-            ? Effect.succeed([])
-            : Effect.fail(new AgentSessionScanError({ operation: "read-projects", cause })),
-        ),
+      const imported = importedTranscriptsOf(runtime);
+      if (imported.length === 0) return Effect.succeed([]);
+      return Effect.map(threadProject(runtime.threadId), (projectId) =>
+        projectId === input.projectId ? imported : [],
       );
     })).flat();
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
@@ -553,7 +573,7 @@ const make = Effect.gen(function* () {
     );
 
     return { importedCount, skippedCount } satisfies AgentSessionImportResult;
-  });
+  }, importLock.withPermits(1));
 
   /**
    * Loading a native session replays its history only into the adapter's own
@@ -653,7 +673,24 @@ const make = Effect.gen(function* () {
     return yield* commit(messages);
   });
 
-  return { importRecentAgentThreads, importNativeHistory };
+  /** Re-imports every project that already holds imported sessions. */
+  const syncImportedProjects = Effect.fn("AgentSessionImporter.syncImportedProjects")(function* () {
+    const projectIds = new Set<ProjectId>();
+    for (const runtime of yield* listRuntimes) {
+      if (importedTranscriptsOf(runtime).length === 0) continue;
+      const projectId = yield* threadProject(runtime.threadId);
+      if (projectId !== null) projectIds.add(projectId);
+    }
+    for (const projectId of projectIds) {
+      yield* importRecentAgentThreads({ projectId }).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not sync agent sessions", { projectId, cause }),
+        ),
+      );
+    }
+  });
+
+  return { importRecentAgentThreads, importNativeHistory, syncImportedProjects };
 });
 
 type AgentSessionImporterShape = Effect.Success<typeof make>;
@@ -664,3 +701,28 @@ export class AgentSessionImporter extends Context.Service<
 >()("t3/project/AgentSessionImporter") {}
 
 export const layer = Layer.effect(AgentSessionImporter, make);
+
+// shortcut: one fixed interval for every server; make it a setting if users need another cadence.
+const AUTO_SYNC_INTERVAL = Duration.minutes(1);
+
+/** Keeps projects that already hold imported sessions current with their transcripts on disk. */
+export const layerAutoSyncWorker = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const importer = yield* AgentSessionImporter;
+    const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+    // Importing spawns git and reads every changed transcript, so skip minutes where none changed.
+    let syncedFingerprint: number | undefined;
+    const syncWhenChanged = Effect.gen(function* () {
+      const fingerprint = yield* scanner.transcriptFingerprint;
+      if (fingerprint === syncedFingerprint) return;
+      yield* importer.syncImportedProjects();
+      syncedFingerprint = fingerprint;
+    });
+    yield* forkParked(
+      syncWhenChanged.pipe(
+        Effect.catch((cause) => Effect.logWarning("Agent session sync failed", { cause })),
+        Effect.repeat(Schedule.spaced(AUTO_SYNC_INTERVAL)),
+      ),
+    );
+  }),
+);

@@ -434,6 +434,9 @@ export const layerProduction = Layer.mergeAll(
   layerProviderContinuationWorkerProvided,
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,
+  AgentSessionImporter.layerAutoSyncWorker.pipe(
+    Layer.provide(Layer.merge(layerAgentSessionImporterProvided, layerAgentSessionScannerProvided)),
+  ),
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
   Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),

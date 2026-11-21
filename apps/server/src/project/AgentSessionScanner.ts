@@ -22,6 +22,7 @@ import * as DateTime from "effect/DateTime";
 import * as NodeStream from "@effect/platform-node/NodeStream";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -85,6 +86,8 @@ const MAX_METADATA_OPERATIONS_PER_SOURCE = MAX_TRANSCRIPTS_PER_SOURCE * 4;
 const MAX_METADATA_RECORDS_PER_SOURCE = 100_000;
 const MAX_METADATA_RECORDS_PER_TRANSCRIPT = 1_000;
 const RECENT_THREAD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+// Shorter than the importer's auto-sync interval, so each sync sees newly written sessions.
+const CANDIDATE_CACHE_TTL_MS = 30_000;
 // Screenshot-heavy transcripts can reach GiB; select fields while streaming to avoid allocating payloads.
 const MAX_IMPORTED_TRANSCRIPT_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORTED_MESSAGES = 200;
@@ -244,6 +247,8 @@ export class AgentSessionScanner extends Context.Service<
       workspaceRoot: string,
       completedSources?: ReadonlyArray<AgentSessionImportSource>,
     ) => Stream.Stream<AgentSessionRecentThread, AgentSessionScanError>;
+    /** Re-lists the transcripts on disk; equal results mean no transcript was added or changed. */
+    readonly transcriptFingerprint: Effect.Effect<number, AgentSessionScanError>;
   }
 >()("t3/project/AgentSessionScanner") {}
 
@@ -1975,10 +1980,33 @@ export const make = Effect.gen(function* () {
   });
 
   let cachedCandidates: Effect.Success<ReturnType<typeof collectCandidates>> | null = null;
+  let cachedAtMs = 0;
+  // Resolving directories spawns git, so imports of several projects share one resolution per list.
+  let cachedDirectoryProjects: Effect.Success<ReturnType<typeof resolveDirectoryProjects>> | null =
+    null;
+  const refreshCandidates = Effect.fn("AgentSessionScanner.refreshCandidates")(function* () {
+    const collected = yield* collectCandidates();
+    cachedCandidates = collected;
+    cachedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
+    cachedDirectoryProjects = null;
+    return collected;
+  });
+
+  const transcriptFingerprint: AgentSessionScanner["Service"]["transcriptFingerprint"] = Effect.map(
+    refreshCandidates(),
+    ({ candidates }) =>
+      Hash.string(
+        candidates
+          .flatMap(({ transcripts }) =>
+            transcripts.map(({ filePath, mtimeMs }) => `${filePath}\0${mtimeMs}`),
+          )
+          .toSorted()
+          .join("\n"),
+      ),
+  );
 
   const scan: AgentSessionScanner["Service"]["scan"] = Effect.gen(function* () {
-    cachedCandidates = yield* collectCandidates();
-    const { candidates: raw, truncated } = cachedCandidates;
+    const { candidates: raw, truncated } = yield* refreshCandidates();
 
     const merged = new Map<
       string,
@@ -2085,18 +2113,25 @@ export const make = Effect.gen(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const cutoffMs = nowMs - RECENT_THREAD_WINDOW_MS;
 
-    // Imports recorded since a budget-truncated collection can free budget for transcripts it cut off.
-    if (cachedCandidates === null || cachedCandidates.metadataTruncated) {
-      cachedCandidates = yield* collectCandidates();
-    }
-    const { candidates } = cachedCandidates;
+    // Imports recorded since a budget-truncated collection can free budget for transcripts it cut off,
+    // and agents keep writing new sessions, so an old list would hide them from later imports.
+    const { candidates } =
+      cachedCandidates === null ||
+      cachedCandidates.metadataTruncated ||
+      nowMs - cachedAtMs > CANDIDATE_CACHE_TTL_MS
+        ? yield* refreshCandidates()
+        : cachedCandidates;
 
     // The scan counts a linked worktree's sessions toward its main checkout, so import them with it.
-    const candidateDirectories = candidates.flatMap((candidate) => {
-      const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
-      return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
-    });
-    const directoryProjects = yield* resolveDirectoryProjects(candidateDirectories);
+    if (cachedDirectoryProjects === null) {
+      cachedDirectoryProjects = yield* resolveDirectoryProjects(
+        candidates.flatMap((candidate) => {
+          const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
+          return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
+        }),
+      );
+    }
+    const directoryProjects = cachedDirectoryProjects;
     const belongsToRoot = Effect.fn("AgentSessionScanner.belongsToRoot")(function* (
       resolved: string,
     ) {
@@ -2351,7 +2386,7 @@ export const make = Effect.gen(function* () {
     completedSources = [],
   ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources));
 
-  return AgentSessionScanner.of({ scan, recentThreads });
+  return AgentSessionScanner.of({ scan, recentThreads, transcriptFingerprint });
 });
 
 export const layer = Layer.effect(AgentSessionScanner, make).pipe(

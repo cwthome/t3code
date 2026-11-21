@@ -109,13 +109,15 @@ malformed records and conversations with no messages, such as a session opened
 in an editor but never used. It skips unreadable or unparseable conversations.
 
 Each import attempt reads up to 100 conversations and 4 GiB per project.
-Conversations with no messages count toward the 4 GiB but not the 100. To
-continue a large batch, or to bring in conversations started or continued outside
-T3 Code since the last import, select the history button next to the project name
-at the top of a thread. A conversation that grew in its own terminal gets the new
-messages, unless you already sent a message to it in T3 Code. Completed
-conversations are not imported again. You can continue without the remaining
-history.
+Conversations with no messages count toward the 4 GiB but not the 100.
+
+After that, T3 Code keeps projects with imported conversations current on its
+own. About once a minute, when a session file changed, it imports conversations
+started or continued outside T3 Code, in every app including mobile. To do it
+right away, select the history button next to the project name at the top of a
+thread. A conversation that grew in its own terminal gets the new messages,
+unless you already sent a message to it in T3 Code. Completed conversations are
+not imported again. You can continue without the remaining history.
 
 You can start without importing. While an import runs, T3 Code stays on the
 Welcome page. If you quit, open the Welcome page again from **Settings → About**; the
