@@ -11,7 +11,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, Var } from "gt-react";
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, HistoryIcon } from "lucide-react";
 import {
   memo,
   useEffect,
@@ -22,12 +22,15 @@ import {
 } from "react";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
 import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { threadEnvironment } from "../../state/threads";
+import { agentSessionImport } from "../../state/agentSessions";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { canShareWithGuestAtom } from "./guestShareAvailability";
 import { useAtomValue } from "@effect/atom-react";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
@@ -99,6 +102,36 @@ export const ChatHeader = memo(function ChatHeader({
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
+  const importAgentSessions = useAtomCommand(agentSessionImport);
+  const [importingSessions, setImportingSessions] = useState(false);
+  const importProjectSessions = async (project: EnvironmentProject) => {
+    setImportingSessions(true);
+    const result = await importAgentSessions({
+      environmentId: project.environmentId,
+      input: { projectId: project.id, expectedWorkspaceRoot: project.workspaceRoot },
+    });
+    setImportingSessions(false);
+    if (result._tag === "Failure") return;
+    const { importedCount, skippedCount } = result.value;
+    toastManager.add({
+      type: skippedCount > 0 ? "warning" : "success",
+      title:
+        importedCount === 0
+          ? gt("No new agent sessions")
+          : gt(
+              "{count, plural, one {Imported {count} thread.} other {Imported {count} threads.}}",
+              { count: importedCount },
+            ),
+      ...(skippedCount > 0
+        ? {
+            description: gt(
+              "{count, plural, one {{count} thread could not be imported.} other {{count} threads could not be imported.}}",
+              { count: skippedCount },
+            ),
+          }
+        : {}),
+    });
+  };
   const [renaming, setRenaming] = useState<{
     threadId: ThreadId;
     environmentId: EnvironmentId;
@@ -290,6 +323,34 @@ export const ChatHeader = memo(function ChatHeader({
                 </TooltipPopup>
               </Tooltip>
             </WorkspaceBreadcrumbItem>
+            {canOperateThread && !activeProject.isScratch ? (
+              <WorkspaceBreadcrumbItem>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label={gt("Import agent sessions into {project}", {
+                          project: activeProjectName,
+                        })}
+                        disabled={importingSessions}
+                        onClick={() => void importProjectSessions(activeProject)}
+                      />
+                    }
+                  >
+                    <HistoryIcon />
+                  </TooltipTrigger>
+                  <TooltipPopup side="top">
+                    {importingSessions
+                      ? gt("Importing agent sessions…")
+                      : gt(
+                          "Import sessions started outside T3 Code (last 30 days, up to 100 per run)",
+                        )}
+                  </TooltipPopup>
+                </Tooltip>
+              </WorkspaceBreadcrumbItem>
+            ) : null}
             <WorkspaceBreadcrumbSeparator>
               <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
             </WorkspaceBreadcrumbSeparator>
