@@ -543,7 +543,7 @@ it.effect("counts only new threads when re-importing cached and recovered transc
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
-it.effect("does not certify new native history after a partial import retry", () =>
+it.effect("completes a partial import retry with the history the transcript gained", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -562,60 +562,125 @@ it.effect("does not certify new native history after a partial import retry", ()
       { role: "user", text: "Continue outside T3", createdAt: timestamp },
       { role: "assistant", text: "Native continuation", createdAt: timestamp },
     );
-    // The thread holds only the original messages, so the continued transcript stays unrecorded.
     expect(yield* (yield* makeImporter([continued])).run).toEqual({
-      importedCount: 0,
-      skippedCount: 1,
+      importedCount: 1,
+      skippedCount: 0,
     });
-    expect(yield* runtimes.list()).toEqual([]);
     expect(
       (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
         (message) => message.text,
       ),
-    ).toEqual(["Fix it", "Fixed"]);
+    ).toEqual(["Fix it", "Fixed", "Continue outside T3", "Native continuation"]);
+    expect(
+      Option.getOrThrow(yield* runtimes.getByThreadId({ threadId })).runtimePayload,
+    ).toMatchObject({ importedTranscripts: [continued.source] });
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
-it.effect("does not record a changed transcript as imported without its new messages", () =>
+it.effect("appends what a transcript gained after its import until a turn runs here", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
-    const first = candidate(
-      CLAUDE_MODEL_SELECTION,
-      "6f1c2a7e-3b4d-4e5f-9a8b-1c2d3e4f5a6b",
-      "claudeAgent",
-    );
+    const sink = yield* EventSink.EventSinkV2;
+    const sessionId = "6f1c2a7e-3b4d-4e5f-9a8b-1c2d3e4f5a6b";
+    const first = candidate(CLAUDE_MODEL_SELECTION, sessionId, "claudeAgent");
     const threadId = importId(first);
+    const texts = Effect.map(projections.getThreadRecords(threadId, ["messages"]), (records) =>
+      records.messages.map((message) => message.text),
+    );
+    const reimport = Effect.fn(function* (
+      size: number,
+      omittedMessageCount: number,
+      messages: ReadonlyArray<readonly ["user" | "assistant", string]>,
+    ) {
+      const next = candidate(CLAUDE_MODEL_SELECTION, sessionId, "claudeAgent");
+      next.source.size = size;
+      next.thread.omittedMessageCount = omittedMessageCount;
+      next.thread.messages = messages.map(([role, text]) => ({ role, text, createdAt: timestamp }));
+      return { result: yield* (yield* makeImporter([next])).run, source: next.source };
+    });
     expect(yield* (yield* makeImporter([first])).run).toEqual({
       importedCount: 1,
       skippedCount: 0,
     });
 
-    const continued = candidate(
-      CLAUDE_MODEL_SELECTION,
-      first.source.providerSessionId,
-      "claudeAgent",
-    );
-    continued.source.size = 200;
-    continued.source.mtimeMs = 3;
-    continued.thread.messages.push(
-      { role: "user", text: "Continue", createdAt: timestamp },
-      { role: "assistant", text: "Continued", createdAt: timestamp },
-    );
-    yield* (yield* makeImporter([continued])).run;
-
-    const recorded = AgentSessionScanner.decodeImportedTranscriptPayload(
+    const continued = yield* reimport(200, 0, [
+      ["user", "Fix it"],
+      ["assistant", "Fixed"],
+      ["user", "Continue"],
+      ["assistant", "Continued"],
+    ]);
+    expect(continued.result).toEqual({ importedCount: 1, skippedCount: 0 });
+    expect(yield* texts).toEqual(["Fix it", "Fixed", "Continue", "Continued"]);
+    expect(
       Option.getOrThrow(yield* runtimes.getByThreadId({ threadId })).runtimePayload,
-    ).pipe(Option.getOrThrow).importedTranscripts;
-    const texts = (yield* projections.getThreadRecords(threadId, ["messages"])).messages.map(
-      (message) => message.text,
-    );
-    expect({
-      recordsChangedTranscript: recorded?.some((source) => source.size === 200) ?? false,
-      showsNewMessages: texts.includes("Continued"),
-    }).not.toEqual({ recordsChangedTranscript: true, showsNewMessages: false });
+    ).toMatchObject({ importedTranscripts: [continued.source] });
+
+    // The import window slid past "Fixed"; the stored tail still leads into it.
+    const slid = yield* reimport(300, 1, [
+      ["user", "Fix it"],
+      ["user", "Continue"],
+      ["assistant", "Continued"],
+      ["assistant", "More"],
+    ]);
+    expect(slid.result).toEqual({ importedCount: 1, skippedCount: 0 });
+    expect(yield* texts).toEqual(["Fix it", "Fixed", "Continue", "Continued", "More"]);
+
+    const { thread } = yield* projections.getThreadRecords(threadId, []);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:run`),
+          type: "run.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: RunId.make(`${threadId}:run`),
+            threadId,
+            ordinal: 1,
+            providerInstanceId: thread.providerInstanceId,
+            modelSelection: thread.modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`${threadId}:prompt`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+      ],
+    });
+    const afterRun = yield* reimport(400, 1, [
+      ["user", "Fix it"],
+      ["assistant", "Continued"],
+      ["assistant", "More"],
+      ["user", "Asked in T3"],
+    ]);
+    expect(afterRun.result).toEqual({ importedCount: 0, skippedCount: 1 });
+    expect(yield* texts).toEqual(["Fix it", "Fixed", "Continue", "Continued", "More"]);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
+
+it("does not append to a thread whose history the transcript no longer starts with", () => {
+  const stored = [
+    { role: "user", text: "Fix it" },
+    { role: "assistant", text: "Fixed" },
+  ];
+  const rewritten = [
+    { role: "user", text: "Fix it" },
+    { role: "assistant", text: "Compacted" },
+    { role: "user", text: "Next" },
+  ];
+  expect(AgentSessionImporter.importedHistoryContinuation(stored, rewritten, false)).toBeNull();
+  // A slide longer than the window leaves no overlap to continue from.
+  expect(
+    AgentSessionImporter.importedHistoryContinuation(stored, [stored[0]!, rewritten[2]!], true),
+  ).toBeNull();
+});
 
 it.effect(
   "copies native session history into the imported thread once, retrying a failed read",

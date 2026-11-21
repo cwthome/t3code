@@ -194,6 +194,42 @@ function messageEvents(input: {
   ];
 }
 
+type HistoryText = { readonly role: string; readonly text: string };
+
+/**
+ * Index of the first message in `next` that the thread does not hold yet, or null when the
+ * thread's messages do not lead into `next`. A windowed import keeps the transcript's first
+ * message and its newest ones, so after the window slides the stored tail must end inside it.
+ */
+export function importedHistoryContinuation(
+  stored: ReadonlyArray<HistoryText>,
+  next: ReadonlyArray<HistoryText>,
+  windowed: boolean,
+): number | null {
+  const same = (left: HistoryText, right: HistoryText) =>
+    left.role === right.role && left.text === right.text;
+  if (stored.length === 0 || next.length === 0 || !same(stored[0]!, next[0]!)) return null;
+  if (!windowed) {
+    return stored.length <= next.length &&
+      stored.every((message, index) => same(message, next[index]!))
+      ? stored.length
+      : null;
+  }
+  if (stored.length === 1) return 1;
+  // An empty overlap would match anywhere, so the stored tail must reach past the first message.
+  for (let end = next.length; end > 1; end--) {
+    const overlap = Math.min(end - 1, stored.length - 1);
+    if (
+      Array.from({ length: overlap }).every((_, offset) =>
+        same(stored[stored.length - overlap + offset]!, next[end - overlap + offset]!),
+      )
+    ) {
+      return end;
+    }
+  }
+  return null;
+}
+
 const make = Effect.gen(function* () {
   const scanner = yield* AgentSessionScanner.AgentSessionScanner;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -334,23 +370,42 @@ const make = Effect.gen(function* () {
             if (existing.value.thread.historyOrigin !== "v1_import") {
               return yield* new AgentSessionThreadModifiedError({ threadId });
             }
-            // A transcript can change after the import, so record it only when the
-            // thread already holds exactly its messages.
+            // The transcript may have grown since the import, as when the session continued in a
+            // terminal: append what it gained, and record it only once the thread holds it all.
             const stored = existing.value.messages;
-            if (
-              stored.length !== thread.messages.length ||
-              stored.some(
-                (message, index) =>
-                  message.role !== thread.messages[index]?.role ||
-                  message.text !== thread.messages[index]?.text,
-              )
-            ) {
-              return false;
+            const start = importedHistoryContinuation(
+              stored,
+              thread.messages,
+              thread.omittedMessageCount > 0,
+            );
+            if (start === null) return false;
+            const added = thread.messages.slice(start);
+            if (added.length > 0) {
+              const appended = yield* threadCommands.withLock(
+                threadId,
+                Effect.gen(function* () {
+                  const current = yield* orchestrator.getThreadRecords(threadId, [
+                    "messages",
+                    "runs",
+                  ]);
+                  // A turn run here writes to the native transcript too, so its tail is not new history.
+                  if (current.runs.length > 0 || current.messages.length !== stored.length) {
+                    return false;
+                  }
+                  yield* eventSink.write({
+                    events: added.flatMap((message, offset) =>
+                      messageEvents({ threadId, index: stored.length + offset, message }),
+                    ),
+                  });
+                  return true;
+                }),
+              );
+              if (!appended) return false;
             }
             yield* persistRuntime;
             yield* runtimes.recordImportedTranscript({ threadId, source });
             importedThreadIds.add(threadId);
-            return null;
+            return added.length > 0 ? true : null;
           }
 
           const model = thread.model ?? DEFAULT_MODEL_BY_PROVIDER[driver] ?? DEFAULT_MODEL;
