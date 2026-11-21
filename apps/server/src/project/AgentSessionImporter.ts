@@ -7,11 +7,11 @@ import {
   AgentSessionImportProjectChangedError,
   AgentSessionImportProjectNotFoundError,
   AgentSessionScanError,
+  agentSessionSourceDriver,
   AgentSessionSource,
   EventId,
   MessageId,
   ProjectId,
-  ProviderDriverKind,
   ThreadId,
   TurnItemId,
   type AgentSessionImportInput,
@@ -335,7 +335,7 @@ const make = Effect.gen(function* () {
               providerSessionId: thread.providerSessionId,
             });
           }
-          const driver = ProviderDriverKind.make(thread.source);
+          const driver = agentSessionSourceDriver(thread.source);
           // Pi resumes by session file path; its session UUID only names the thread.
           const nativeThreadId =
             thread.source === "pi" ? source.filePath : thread.providerSessionId;
@@ -464,6 +464,8 @@ const make = Effect.gen(function* () {
               nativeId: nativeThreadId,
               strength: "strong",
             },
+            // Matches threads imported through ACP session management.
+            ...(thread.source === "omp" ? { nativeMetadata: { itemIdentityVersion: 2 } } : {}),
             nativeConversationHeadRef: null,
             status: "idle",
             firstRunOrdinal: null,

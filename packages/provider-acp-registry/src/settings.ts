@@ -68,3 +68,8 @@ export const AcpRegistrySettings = makeProviderSettingsSchema(
   },
 );
 export type AcpRegistrySettings = typeof AcpRegistrySettings.Type;
+
+/** A local `omp` (oh-my-pi) install, recognised by its executable name. */
+export const isLocalOmp = (settings: Pick<AcpRegistrySettings, "source" | "commandPath">) =>
+  settings.source === "local" &&
+  /^omp(\.exe|\.cmd)?$/i.test(settings.commandPath.split(/[\\/]/).pop() ?? "");

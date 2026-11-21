@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  agentSessionSourceDriver,
   type AgentSessionSource,
   type ServerSettingsError,
   EventId,
@@ -101,6 +102,7 @@ function candidate(
 }
 
 const PI_MODEL_SELECTION = { instanceId: ProviderInstanceId.make("pi"), model: "default" };
+const OMP_MODEL_SELECTION = { instanceId: ProviderInstanceId.make("omp"), model: "default" };
 
 // Pi threads are owned by their session file path, not the session UUID.
 const nativeId = ({ source }: ReturnType<typeof candidate>) =>
@@ -121,7 +123,7 @@ const seedOwner = Effect.fn(function* (
   const { providerInstanceId, providerSessionId, provider } = source.source;
   const nativeThreadId = nativeId(source);
   const threadId = ThreadId.make(`owner:${providerInstanceId}:${providerSessionId}`);
-  const driver = ProviderDriverKind.make(provider);
+  const driver = agentSessionSourceDriver(provider);
   const providerThread: OrchestrationV2ProviderThread = {
     id: ids.derive.providerThread({ driver, nativeThreadId }),
     driver,
@@ -299,11 +301,14 @@ it.effect(
       );
       const deleted = candidate(CODEX_MODEL_SELECTION, "deleted");
       const ownedPi = candidate(PI_MODEL_SELECTION, "owned-pi", "pi");
+      // omp sessions T3 already runs through ACP must not import a second time.
+      const ownedOmp = candidate(OMP_MODEL_SELECTION, "owned-omp", "omp");
       const owners = [
         yield* seedOwner(active),
         yield* seedOwner(archived, "archived"),
         yield* seedOwner(deleted, "deleted"),
         yield* seedOwner(ownedPi),
+        yield* seedOwner(ownedOmp),
       ];
       const before = yield* Effect.forEach(owners, (id) =>
         projections.getThreadRecords(id, ["providerThreads"]),
@@ -317,18 +322,21 @@ it.effect(
       unowned.thread.omittedMessageCount = 1;
       unowned.worktree = { path: "/workspace/project/.claude/worktrees/feat", branch: "feat" };
       const unownedPi = candidate(PI_MODEL_SELECTION, "unowned-pi", "pi");
+      const unownedOmp = candidate(OMP_MODEL_SELECTION, "unowned-omp", "omp");
       const importer = yield* makeImporter([
         active,
         archived,
         deleted,
         ownedPi,
+        ownedOmp,
         otherInstance,
         unowned,
         unownedPi,
+        unownedOmp,
       ]);
 
-      expect(yield* importer.run).toEqual({ importedCount: 3, skippedCount: 0 });
-      for (const source of [active, archived, deleted, ownedPi]) {
+      expect(yield* importer.run).toEqual({ importedCount: 4, skippedCount: 0 });
+      for (const source of [active, archived, deleted, ownedPi, ownedOmp]) {
         const threadId = importId(source);
         expect(yield* Effect.option(projections.getThread(threadId))).toEqual(Option.none());
         expect(yield* events.read({ threadId }).pipe(Stream.runCollect)).toEqual([]);
@@ -345,8 +353,15 @@ it.effect(
             "event" in stored ? [stored.event.threadId] : [],
           ),
         ),
-      ).toEqual(new Set([importId(otherInstance), importId(unowned), importId(unownedPi)]));
-      for (const source of [otherInstance, unowned, unownedPi]) {
+      ).toEqual(
+        new Set([
+          importId(otherInstance),
+          importId(unowned),
+          importId(unownedPi),
+          importId(unownedOmp),
+        ]),
+      );
+      for (const source of [otherInstance, unowned, unownedPi, unownedOmp]) {
         const threadId = importId(source);
         const records = yield* projections.getThreadRecords(threadId, [
           "messages",
@@ -371,7 +386,10 @@ it.effect(
         expect(records.thread.worktreePath).toBe(source.worktree?.path ?? null);
         expect(records.thread.branch).toBe(source.worktree?.branch ?? null);
         expect(records.thread.activeProviderThreadId).toBe(records.providerThreads[0]?.id);
-        expect(records.providerThreads[0]?.nativeThreadRef?.nativeId).toBe(nativeId(source));
+        expect(records.providerThreads[0]?.nativeThreadRef).toMatchObject({
+          driver: agentSessionSourceDriver(source.source.provider),
+          nativeId: nativeId(source),
+        });
         expect(Option.getOrThrow(yield* runtimes.getByThreadId({ threadId }))).toMatchObject({
           providerInstanceId: source.source.providerInstanceId,
           resumeCursor:

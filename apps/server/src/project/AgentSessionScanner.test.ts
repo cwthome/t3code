@@ -1548,7 +1548,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
-    it.effect("imports recent Claude, Codex, and Pi sessions for the selected project only", () =>
+    it.effect("imports recent Claude, Codex, Pi, and omp sessions for the selected project", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
         const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
@@ -1556,6 +1556,8 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
         const codexHomePath = yield* makeTempDir("t3code-codex-home-");
         const piAgentDir = yield* makeTempDir("t3code-pi-agent-");
+        const ompHome = yield* makeTempDir("t3code-omp-home-");
+        const otherAcpHome = yield* makeTempDir("t3code-acp-home-");
         const workspace = yield* makeTempDir("t3code-workspace-");
         const otherWorkspace = yield* makeTempDir("t3code-workspace-other-");
 
@@ -1688,27 +1690,69 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           ].join("\n"),
           mtimeMs: nowMs - 2 * 24 * 60 * 60 * 1000,
         });
+        // omp writes Pi's format under ~/.omp/agent, led by a title slot without tree links.
+        const ompTranscript = (sessionId: string) =>
+          [
+            encodeTranscriptRecord({ type: "title", v: 1, title: "omp sidebar" }),
+            encodeTranscriptRecord({ type: "session", version: 3, id: sessionId, cwd: workspace }),
+            piMessage("o1", null, { role: "user", content: "List omp projects" }),
+            piMessage("o2", "o1", {
+              role: "assistant",
+              content: [{ type: "text", text: "Listed" }],
+            }),
+          ].join("\n");
+        yield* writeTranscript({
+          filePath: path.join(ompHome, ".omp", "agent", "sessions", "--selected--", "omp.jsonl"),
+          contents: ompTranscript("omp-recent"),
+          mtimeMs: nowMs - 45 * 60 * 1000,
+        });
+        // Another local ACP agent's home is never read as omp history.
+        yield* writeTranscript({
+          filePath: path.join(otherAcpHome, ".omp", "agent", "sessions", "--selected--", "x.jsonl"),
+          contents: ompTranscript("not-omp"),
+          mtimeMs: nowMs - 45 * 60 * 1000,
+        });
+        const acpInstance = (commandPath: string, home: string) => ({
+          driver: ProviderDriverKind.make("acpRegistry"),
+          environment: [
+            { name: "HOME", value: home, sensitive: false },
+            { name: "PI_CODING_AGENT_DIR", value: "", sensitive: false },
+            { name: "PI_CODING_AGENT_SESSION_DIR", value: "", sensitive: false },
+          ],
+          config: { source: "local", commandPath },
+        });
 
         const threads = yield* runRecentThreads({
           claudeHomePath,
           codexHomePath,
           piAgentDir,
           workspaceRoot: workspace,
+          providerInstances: {
+            [ProviderInstanceId.make("omp")]: acpInstance("/home/me/.bun/bin/omp", ompHome),
+            [ProviderInstanceId.make("other-acp")]: acpInstance("/usr/bin/kimi", otherAcpHome),
+          },
         });
 
         expect(threads.map((thread) => thread.providerSessionId)).toEqual([
           "pi-recent",
+          "omp-recent",
           "codex-recent",
           "claude-recent",
           "pi-v1",
         ]);
         expect(threads.map((thread) => thread.messages.map((message) => message.text))).toEqual([
           ["Plan the change", "Active answer"],
+          ["List omp projects", "Listed"],
           ["Review this code", "Looks good"],
           ["Fix the project", "Done"],
           ["Legacy prompt", "Legacy answer"],
         ]);
         expect(threads[0]).toMatchObject({ source: "pi", title: "Pi refactor" });
+        expect(threads[1]).toMatchObject({
+          source: "omp",
+          providerInstanceId: "omp",
+          title: "omp sidebar",
+        });
       }),
     );
 

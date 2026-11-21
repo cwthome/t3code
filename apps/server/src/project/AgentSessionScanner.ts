@@ -3,6 +3,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeZlib from "node:zlib";
 
 import {
+  agentSessionSourceDriver,
   AgentSessionImportSource,
   AgentSessionScanError,
   ClaudeSettings,
@@ -43,6 +44,7 @@ import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
+import { AcpRegistrySettings, isLocalOmp } from "@t3tools/provider-acp-registry/settings";
 import * as ServerSettings from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import {
@@ -127,6 +129,8 @@ const TranscriptRecord = Schema.Struct({
   id: Schema.optional(Schema.String),
   parentId: Schema.optional(Schema.NullOr(Schema.String)),
   name: Schema.optional(Schema.String),
+  // omp names a session in its leading `title` slot and in `title_change` entries.
+  title: Schema.optional(Schema.String),
   timestamp: Schema.optional(Schema.String),
   cwd: Schema.optional(Schema.String),
   sessionId: Schema.optional(Schema.String),
@@ -159,6 +163,7 @@ const CodexSessionIndexEntry = Schema.Struct({
 
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
 const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
+const decodeAcpRegistrySettings = Schema.decodeUnknownOption(AcpRegistrySettings);
 const decodeTranscriptRecord = Schema.decodeUnknownOption(Schema.fromJsonString(TranscriptRecord));
 const decodeTranscriptValue = Schema.decodeUnknownOption(TranscriptRecord);
 const decodePiEntryLinks = Schema.decodeUnknownOption(
@@ -482,6 +487,11 @@ function activePiBranch(
   return branch.toReversed();
 }
 
+// omp (oh-my-pi) writes Pi's session format.
+function isPiFormat(source: AgentSessionSource): boolean {
+  return source === "pi" || source === "omp";
+}
+
 function isPiConversationRecord(
   record: DecodedTranscriptRecord,
 ): record is DecodedTranscriptRecord & {
@@ -521,14 +531,18 @@ function parseAgentSessionRecords(
   let providerSessionId =
     input.source === "codex"
       ? ""
-      : input.source === "pi"
+      : isPiFormat(input.source)
         ? records.find((record) => record.type === "session")?.id?.trim() || input.fallbackSessionId
         : (claudeFields.sessionId ?? input.fallbackSessionId);
   // Pi titles a session by its latest session_info on any branch; an empty name clears it.
   const title =
     input.source === "pi"
       ? records.findLast((record) => record.type === "session_info")?.name?.trim() || null
-      : (claudeFields.title ?? null);
+      : input.source === "omp"
+        ? records.find((record) => record.type === "title")?.title?.trim() ||
+          records.findLast((record) => record.type === "title_change")?.title?.trim() ||
+          null
+        : (claudeFields.title ?? null);
   let model = claudeFields.model ?? null;
   let derivedTitle: string | undefined;
   // Names a session whose only request was a bare command, such as `/review`.
@@ -629,9 +643,9 @@ function parseAgentSessionRecords(
   };
 
   let recordIndex = -1;
-  for (const record of input.source === "pi" ? activePiBranch(records) : records) {
+  for (const record of isPiFormat(input.source) ? activePiBranch(records) : records) {
     recordIndex += 1;
-    if (input.source === "pi") {
+    if (isPiFormat(input.source)) {
       if (!isPiConversationRecord(record)) continue;
       const text = extractText(record.message.content);
       if (text.length === 0) continue;
@@ -770,7 +784,7 @@ function shouldRetainDecodedRecord(
   record: DecodedTranscriptRecord,
 ): boolean {
   // Any Pi entry can be a link on the active branch.
-  if (source === "pi") return true;
+  if (isPiFormat(source)) return true;
   if (source === "claudeAgent") {
     if (isHiddenClaudeRecord(record) || (record.type !== "user" && record.type !== "assistant")) {
       return false;
@@ -1328,7 +1342,7 @@ export const make = Effect.gen(function* () {
               reader.write(decoder.decode());
               const value = reader.finish();
               const decoded = decodeTranscriptValue(value);
-              if (Option.isNone(decoded) && source === "pi") {
+              if (Option.isNone(decoded) && isPiFormat(source)) {
                 // Pi accepts messages this schema rejects, such as null content; keep their tree links.
                 records.push(...Option.toArray(decodePiEntryLinks(value)));
               } else if (Option.isSome(decoded)) {
@@ -1340,7 +1354,7 @@ export const make = Effect.gen(function* () {
                   if (source === "claudeAgent") {
                     historyBytes += recordBytes - claudeHistory.push(decoded.value, recordBytes);
                   } else if (
-                    source === "pi" &&
+                    isPiFormat(source) &&
                     decoded.value.type === "message" &&
                     !isPiConversationRecord(decoded.value)
                   ) {
@@ -1796,19 +1810,24 @@ export const make = Effect.gen(function* () {
     let truncated = false;
     let metadataTruncated = false;
 
-    for (const source of ["claudeAgent", "codex", "pi"] as const) {
+    for (const source of ["claudeAgent", "codex", "pi", "omp"] as const) {
+      const driver = agentSessionSourceDriver(source);
       const instances: Array<{
         readonly instanceId: ProviderInstanceId;
         readonly config: ProviderInstanceConfig;
       }> = Object.entries(settings.providerInstances)
         .filter(
-          ([, instance]) => instance.driver === source && resolveProviderInstanceEnabled(instance),
+          ([, instance]) =>
+            instance.driver === driver &&
+            resolveProviderInstanceEnabled(instance) &&
+            (source !== "omp" ||
+              Option.exists(decodeAcpRegistrySettings(instance.config ?? {}), isLocalOmp)),
         )
         .map(([instanceId, config]) => ({
           instanceId: ProviderInstanceId.make(instanceId),
           config,
         }));
-      if (!Object.hasOwn(settings.providerInstances, source)) {
+      if (source !== "omp" && !Object.hasOwn(settings.providerInstances, source)) {
         const defaultInstance = {
           instanceId: ProviderInstanceId.make(source),
           config: { driver: ProviderDriverKind.make(source) },
@@ -1834,14 +1853,23 @@ export const make = Effect.gen(function* () {
         };
 
         let homePath: string;
-        if (source === "pi") {
+        if (source === "pi" || source === "omp") {
           const environment = yield* mergeProviderInstanceEnvironment(
             instance.environment,
             hostEnvironment,
           ).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+          const home = piHome(environment, homeDir, platform);
+          // omp reads Pi's directory variables but defaults to ~/.omp/agent.
+          // shortcut: ignores omp profiles and XDG data dirs; resolve them like omp's dirs.ts if sessions go missing.
           homePath = resolvePiSessionsDir(
-            environment,
-            piHome(environment, homeDir, platform),
+            source === "omp"
+              ? {
+                  ...environment,
+                  PI_CODING_AGENT_DIR:
+                    environment.PI_CODING_AGENT_DIR?.trim() || path.join(home, ".omp", "agent"),
+                }
+              : environment,
+            home,
             path,
           );
         } else if (source === "claudeAgent") {

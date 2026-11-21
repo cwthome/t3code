@@ -16,6 +16,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  agentSessionSourceDriver,
   AgentSessionSource,
   AuthProvidersManageScope,
   AuthRelayReadScope,
@@ -435,7 +436,8 @@ function useWelcomeAgents(environmentId: EnvironmentId) {
   };
 }
 
-const isImportSource = Schema.is(AgentSessionSource);
+const IMPORT_DRIVERS = new Set<string>(AgentSessionSource.literals.map(agentSessionSourceDriver));
+const isImportSource = (driver: string) => IMPORT_DRIVERS.has(driver);
 
 // The setup card opens below a long list, so bring it into view once.
 const revealOnMount = (node: HTMLElement | null) => node?.scrollIntoView({ block: "nearest" });
@@ -762,7 +764,7 @@ function AgentsSection({
           onOpenChange={setAddingProvider}
           onCreated={(_instanceId, driver) => {
             void refreshProviders({ environmentId, input: {} });
-            // A new Claude Code, Codex, or Pi instance can bring more history to import.
+            // A new Claude Code, Codex, Pi, or ACP (omp) instance can bring more history to import.
             if (isImportSource(driver)) onImportSourceEnabled();
           }}
         />
@@ -1951,6 +1953,7 @@ const IMPORT_SOURCE_NAMES: Record<AgentSessionSource, string> = {
   claudeAgent: "Claude Code",
   codex: "Codex",
   pi: "Pi",
+  omp: "omp",
 };
 function useImportSourcesLabel() {
   return new Intl.ListFormat(useLocale(), { type: "conjunction" }).format(
@@ -1978,13 +1981,13 @@ function ImportRowMeta({
         ? gt("now", { $context: "relative time" })
         : relative.value;
   return (
-    <span className="ml-auto grid shrink-0 grid-cols-[1rem_1rem_1rem_2.5rem_2.25rem] items-center gap-x-1 text-xs text-muted-foreground tabular-nums">
+    <span className="ml-auto grid shrink-0 grid-cols-[1rem_1rem_1rem_1rem_2.5rem_2.25rem] items-center gap-x-1 text-xs text-muted-foreground tabular-nums">
       {AgentSessionSource.literals.map((source) => (
         <span key={source} className="flex size-4 items-center justify-center">
           {sources?.includes(source) ? (
             <span role="img" aria-label={IMPORT_SOURCE_NAMES[source]}>
               <ProviderInstanceIcon
-                driverKind={ProviderDriverKind.make(source)}
+                driverKind={agentSessionSourceDriver(source)}
                 displayName={IMPORT_SOURCE_NAMES[source]}
                 iconClassName="size-3"
               />

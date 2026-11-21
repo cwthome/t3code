@@ -1,9 +1,13 @@
 import * as Schema from "effect/Schema";
 import { IsoDateTime, NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { ProviderInstanceId } from "./providerInstance.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
-export const AgentSessionSource = Schema.Literals(["claudeAgent", "codex", "pi"]);
+export const AgentSessionSource = Schema.Literals(["claudeAgent", "codex", "pi", "omp"]);
 export type AgentSessionSource = typeof AgentSessionSource.Type;
+
+/** omp (oh-my-pi) runs as a local ACP registry agent; every other source is its own driver. */
+export const agentSessionSourceDriver = (source: AgentSessionSource) =>
+  ProviderDriverKind.make(source === "omp" ? "acpRegistry" : source);
 
 export const AgentSessionImportSource = Schema.Struct({
   provider: AgentSessionSource,
