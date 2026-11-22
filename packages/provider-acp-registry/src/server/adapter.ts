@@ -11,7 +11,7 @@ import {
 } from "./devinAcp.ts";
 import { extractDroidElicitationForm } from "./droidAcp.ts";
 import { makeKimiPromptOutcomeWatch } from "./kimiAcp.ts";
-import { extractOmpElicitationForm } from "./ompAcp.ts";
+import { extractOmpElicitationForm, findTerminalOmpHolder } from "./ompAcp.ts";
 import { extractOpenCodeElicitationForm } from "./opencodeAcp.ts";
 import {
   copilotClientCapabilitiesMeta,
@@ -40,6 +40,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   normalizeAcpRegistryCommands,
   normalizeAcpRegistryLiveConfiguration,
@@ -68,6 +69,8 @@ import {
 
 export const ACP_REGISTRY_PROVIDER = ProviderDriverKind.make("acpRegistry");
 export const ACP_REGISTRY_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(ACP_REGISTRY_PROVIDER);
+// Long enough that a session reopened for the next turn is marked busy before it lapses.
+const OMP_IDLE_RELEASE_MS = 30_000;
 
 const DEFAULT_ACP_REGISTRY_SETTINGS = Schema.decodeSync(AcpRegistrySettings)({});
 const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
@@ -393,7 +396,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
         }),
     ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
   };
-  return yield* makeAcpAdapterV2({
+  const adapter = yield* makeAcpAdapterV2({
     instanceId: options.instanceId,
     flavor,
     selfInvocation: options.selfInvocation,
@@ -410,6 +413,41 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
         }
       : {}),
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
+  });
+  if (!isOmp) return adapter;
+  // A terminal `omp --resume` and T3 must take turns on one session; see findTerminalOmpHolder.
+  const fileSystem = yield* FileSystem.FileSystem;
+  return ProviderAdapter.ProviderAdapterV2.of({
+    ...adapter,
+    openSession: Effect.fn("AcpRegistryAdapterV2.openOmpSession")(function* (input) {
+      const runtime = yield* adapter.openSession(input);
+      return {
+        ...runtime,
+        get providerSession() {
+          return runtime.providerSession;
+        },
+        // Hand the session back to the terminal soon after a T3 turn instead of after 30 minutes.
+        idleReleaseAfterMs: OMP_IDLE_RELEASE_MS,
+        resumeThread: Effect.fn("AcpRegistryAdapterV2.resumeOmpThread")(function* (resume) {
+          const sessionId = resume.providerThread.nativeThreadRef?.nativeId;
+          const holder =
+            sessionId == null
+              ? undefined
+              : yield* findTerminalOmpHolder(sessionId, process.pid).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                );
+          if (holder !== undefined) {
+            return yield* new ProviderAdapter.ProviderAdapterThreadInUseError({
+              driver: ACP_REGISTRY_PROVIDER,
+              providerThreadId: resume.providerThread.id,
+              detail: `This omp session is open in a terminal (pid ${holder}). omp lets one process write to a session at a time. Quit omp there, then send your message again.`,
+              cause: `omp pid ${holder} holds session ${sessionId}`,
+            });
+          }
+          return yield* runtime.resumeThread(resume);
+        }),
+      } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    }),
   });
 });
 
