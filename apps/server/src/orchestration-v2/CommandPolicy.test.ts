@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  AGENT_SESSION_TERMINAL_RUN_PREFIX,
   CommandId,
   MessageId,
   type OrchestrationV2ProviderCapabilities,
@@ -118,6 +119,27 @@ it("resolves automatic message delivery from authoritative provider capabilities
     ),
     { type: "restart_active", targetRunId: activeRunId },
   );
+});
+
+it("queues messages behind a turn running in the session's own terminal", () => {
+  const terminalRunId = RunId.make(`${AGENT_SESSION_TERMINAL_RUN_PREFIX}import:omp:session:2`);
+  const projection = {
+    runs: [{ id: terminalRunId, status: "running", providerThreadId: null, activeAttemptId: null }],
+    messages: [],
+    providerThreads: [],
+    providerSessions: [],
+    providerTurns: [],
+  } as unknown as OrchestrationV2ThreadProjection;
+  for (const intent of ["auto", "steer", "restart"] as const) {
+    assert.deepEqual(
+      CommandPolicy.resolveMessageDispatchIntent(
+        projection,
+        { type: "steer_active", targetRunId: terminalRunId },
+        intent,
+      ),
+      { type: "queue_after_active" },
+    );
+  }
 });
 
 it.each(["preparing", "starting"] as const)(

@@ -11,6 +11,7 @@ import {
   MessageId,
   RunId,
   ThreadId,
+  TurnItemId,
   type ApplicationStoredEvent,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
@@ -198,6 +199,8 @@ const makeImporter = Effect.fn(function* (
     readonly workspaceRoot: string;
     readonly scanner: AgentSessionScanner.AgentSessionScanner["Service"];
   },
+  /** Which transcripts an omp process holds open, as a terminal session mid-turn does. */
+  isOpenInOmp: (filePath: string) => boolean = () => false,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const events = yield* EventStore.EventStoreV2;
@@ -242,6 +245,7 @@ const makeImporter = Effect.fn(function* (
           realScan === undefined
             ? Layer.mock(AgentSessionScanner.AgentSessionScanner)({
                 recentThreads: () => Stream.fromIterable(candidates),
+                isOpenInOmp: (filePath) => Effect.sync(() => isOpenInOmp(filePath)),
               })
             : Layer.succeed(AgentSessionScanner.AgentSessionScanner, realScan.scanner),
           Layer.mock(ProjectService.ProjectService)({
@@ -266,6 +270,7 @@ const makeImporter = Effect.fn(function* (
                     (cause) => new Orchestrator.OrchestratorProjectionError({ threadId, cause }),
                   ),
                 ),
+            resumeQueuedRuns: Effect.succeed(0),
           }),
           Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)(
             getAdapter === undefined ? {} : { get: getAdapter },
@@ -595,7 +600,7 @@ it.effect("completes a partial import retry with the history the transcript gain
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
-it.effect("appends what a transcript gained after its import until a turn runs here", () =>
+it.effect("appends what a transcript gained after its import, also once a turn here ends", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
@@ -609,12 +614,16 @@ it.effect("appends what a transcript gained after its import until a turn runs h
     const reimport = Effect.fn(function* (
       size: number,
       omittedMessageCount: number,
-      messages: ReadonlyArray<readonly ["user" | "assistant", string]>,
+      messages: ReadonlyArray<readonly ["user" | "assistant", string, string?]>,
     ) {
       const next = candidate(CLAUDE_MODEL_SELECTION, sessionId, "claudeAgent");
       next.source.size = size;
       next.thread.omittedMessageCount = omittedMessageCount;
-      next.thread.messages = messages.map(([role, text]) => ({ role, text, createdAt: timestamp }));
+      next.thread.messages = messages.map(([role, text, createdAt = timestamp]) => ({
+        role,
+        text,
+        createdAt,
+      }));
       return { result: yield* (yield* makeImporter([next])).run, source: next.source };
     });
     expect(yield* (yield* makeImporter([first])).run).toEqual({
@@ -644,42 +653,245 @@ it.effect("appends what a transcript gained after its import until a turn runs h
     expect(slid.result).toEqual({ importedCount: 1, skippedCount: 0 });
     expect(yield* texts).toEqual(["Fix it", "Fixed", "Continue", "Continued", "More"]);
 
+    // A turn runs here; omp writes its prompt with extra context and its reply in its own words.
+    const t3At = DateTime.makeUnsafe("2026-09-01T10:01:00.000Z");
     const { thread } = yield* projections.getThreadRecords(threadId, []);
-    yield* sink.write({
-      events: [
+    const runId = RunId.make(`${threadId}:run`);
+    const run = (status: "running" | "completed") => ({
+      id: EventId.make(`${threadId}:run:${status}`),
+      type: "run.updated" as const,
+      threadId,
+      occurredAt: t3At,
+      payload: {
+        id: runId,
+        threadId,
+        ordinal: 1,
+        providerInstanceId: thread.providerInstanceId,
+        modelSelection: thread.modelSelection,
+        providerThreadId: null,
+        userMessageId: MessageId.make(`${threadId}:t3-prompt`),
+        rootNodeId: null,
+        activeAttemptId: null,
+        status,
+        requestedAt: t3At,
+        startedAt: t3At,
+        completedAt: status === "completed" ? t3At : null,
+        checkpointId: null,
+        contextHandoffId: null,
+      },
+    });
+    const t3Message = (role: "user" | "assistant", text: string, ordinal: number) => {
+      const messageId = MessageId.make(`${threadId}:t3-${role}`);
+      const itemId = TurnItemId.make(`${threadId}:t3-${role}-item`);
+      const common = {
+        id: itemId,
+        threadId,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal,
+        status: "completed" as const,
+        title: null,
+        startedAt: t3At,
+        completedAt: t3At,
+        updatedAt: t3At,
+      };
+      return [
         {
-          id: EventId.make(`${threadId}:run`),
-          type: "run.updated",
+          id: EventId.make(`${messageId}:message`),
+          type: "message.updated" as const,
           threadId,
-          occurredAt: now,
+          occurredAt: t3At,
           payload: {
-            id: RunId.make(`${threadId}:run`),
+            createdBy: role === "user" ? ("user" as const) : ("agent" as const),
+            creationSource: "web" as const,
+            id: messageId,
             threadId,
-            ordinal: 1,
-            providerInstanceId: thread.providerInstanceId,
-            modelSelection: thread.modelSelection,
-            providerThreadId: null,
-            userMessageId: MessageId.make(`${threadId}:prompt`),
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: "completed",
-            requestedAt: now,
-            startedAt: now,
-            completedAt: now,
-            checkpointId: null,
-            contextHandoffId: null,
+            runId,
+            nodeId: null,
+            role,
+            text,
+            attachments: [],
+            streaming: false,
+            createdAt: t3At,
+            updatedAt: t3At,
           },
         },
+        {
+          id: EventId.make(`${messageId}:item`),
+          type: "turn-item.updated" as const,
+          threadId,
+          occurredAt: t3At,
+          payload:
+            role === "user"
+              ? {
+                  ...common,
+                  createdBy: "user" as const,
+                  creationSource: "web" as const,
+                  type: "user_message" as const,
+                  messageId,
+                  inputIntent: "turn_start" as const,
+                  text,
+                  attachments: [],
+                }
+              : {
+                  ...common,
+                  type: "assistant_message" as const,
+                  messageId,
+                  text,
+                  streaming: false,
+                },
+        },
+      ];
+    };
+    yield* sink.write({
+      events: [
+        run("running"),
+        ...t3Message("user", "Asked in T3", 50),
+        ...t3Message("assistant", "T3 answer", 51),
       ],
     });
-    const afterRun = yield* reimport(400, 1, [
+    const handedBack = [
       ["user", "Fix it"],
-      ["assistant", "Continued"],
       ["assistant", "More"],
-      ["user", "Asked in T3"],
+      ["user", "<context>\nAsked in T3"],
+      ["assistant", "T3 answer, as omp wrote it"],
+      ["user", "Back in terminal", "2026-09-01T10:05:00.000Z"],
+      ["assistant", "Terminal answer", "2026-09-01T10:05:00.000Z"],
+    ] as const;
+    const stored = ["Fix it", "Fixed", "Continue", "Continued", "More", "Asked in T3", "T3 answer"];
+    // The timeline orders a thread's items by ordinal.
+    const timeline = Effect.map(
+      projections.getThreadRecords(threadId, ["turnItems"]),
+      ({ turnItems }) =>
+        turnItems
+          .toSorted((left, right) => left.ordinal - right.ordinal)
+          .flatMap((item) => ("text" in item ? [item.text] : [])),
+    );
+    // Mid-turn the transcript is still the turn's own output.
+    expect((yield* reimport(400, 1, handedBack)).result).toEqual({
+      importedCount: 0,
+      skippedCount: 1,
+    });
+    expect(yield* timeline).toEqual(stored);
+
+    yield* sink.write({ events: [run("completed")] });
+    expect((yield* reimport(500, 1, handedBack)).result).toEqual({
+      importedCount: 1,
+      skippedCount: 0,
+    });
+    // The terminal turn becomes a finished run after the one that ran here.
+    expect(
+      (yield* projections.getThreadRecords(threadId, ["runs"])).runs
+        .map((run) => [run.ordinal, run.status])
+        .toSorted(),
+    ).toEqual([
+      [1, "completed"],
+      [2, "completed"],
     ]);
-    expect(afterRun.result).toEqual({ importedCount: 0, skippedCount: 1 });
-    expect(yield* texts).toEqual(["Fix it", "Fixed", "Continue", "Continued", "More"]);
+    expect(yield* timeline).toEqual([...stored, "Back in terminal", "Terminal answer"]);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("shows an omp terminal turn as running until it ends or its process exits", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const first = candidate(OMP_MODEL_SELECTION, "omp-live", "omp");
+    const threadId = importId(first);
+    const candidates: Array<AgentSessionScanner.AgentSessionRecentThread> = [first];
+    let held = false;
+    const importer = yield* makeImporter(
+      candidates,
+      Effect.void,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => held,
+    );
+    expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+    const grow = (
+      size: number,
+      inProgress: boolean,
+      messages: ReadonlyArray<readonly ["user" | "assistant", string]>,
+    ) => {
+      const next = candidate(OMP_MODEL_SELECTION, "omp-live", "omp");
+      next.source.size = size;
+      candidates.splice(0, candidates.length, {
+        ...next,
+        thread: {
+          ...next.thread,
+          inProgress,
+          messages: messages.map(([role, text]) => ({ role, text, createdAt: timestamp })),
+        },
+      });
+      return importer.run;
+    };
+    const state = Effect.map(
+      projections.getThreadRecords(threadId, ["runs", "turnItems"]),
+      ({ runs, turnItems }) => ({
+        runs: runs.map((run) => [run.ordinal, run.status]).toSorted(),
+        timeline: turnItems
+          .toSorted((left, right) => left.ordinal - right.ordinal)
+          .flatMap((item) => ("text" in item ? [item.text] : [])),
+      }),
+    );
+
+    held = true;
+    yield* grow(200, true, [
+      ["user", "Fix it"],
+      ["assistant", "Fixed"],
+      ["user", "Continue"],
+      ["assistant", "Looking"],
+    ]);
+    expect(yield* state).toEqual({
+      runs: [[1, "running"]],
+      timeline: ["Fix it", "Fixed", "Continue", "Looking"],
+    });
+    // Imports start settled; clients list running work only among active threads.
+    expect((yield* projections.getThreadRecords(threadId, [])).thread.settledOverride).toBeNull();
+
+    yield* grow(300, false, [
+      ["user", "Fix it"],
+      ["assistant", "Fixed"],
+      ["user", "Continue"],
+      ["assistant", "Looking"],
+      ["assistant", "Continued"],
+    ]);
+    expect(yield* state).toEqual({
+      runs: [[1, "completed"]],
+      timeline: ["Fix it", "Fixed", "Continue", "Looking", "Continued"],
+    });
+
+    yield* grow(400, true, [
+      ["user", "Fix it"],
+      ["assistant", "Fixed"],
+      ["user", "Continue"],
+      ["assistant", "Looking"],
+      ["assistant", "Continued"],
+      ["user", "Again"],
+    ]);
+    expect((yield* state).runs).toEqual([
+      [1, "completed"],
+      [2, "running"],
+    ]);
+
+    // The process exits mid-turn without writing again, so the transcript is unchanged.
+    held = false;
+    const unchanged = candidates[0];
+    if (unchanged?._tag !== "Importable") throw new Error("expected an importable transcript");
+    candidates.splice(0, 1, { _tag: "AlreadyImported", source: unchanged.source });
+    yield* importer.run;
+    expect(yield* state).toEqual({
+      runs: [
+        [1, "completed"],
+        [2, "interrupted"],
+      ],
+      timeline: ["Fix it", "Fixed", "Continue", "Looking", "Continued", "Again"],
+    });
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
@@ -698,6 +910,16 @@ it("does not append to a thread whose history the transcript no longer starts wi
   expect(
     AgentSessionImporter.importedHistoryContinuation(stored, [stored[0]!, rewritten[2]!], true),
   ).toBeNull();
+  // After a turn here, a transcript without the thread's last prompt has nothing to anchor on,
+  // whether the prompt was sent here or imported.
+  for (const imported of [false, true]) {
+    expect(
+      AgentSessionImporter.continuationAfterHandback(
+        stored.map((message) => ({ ...message, imported })),
+        [{ role: "user", text: "Other" }],
+      ),
+    ).toBeNull();
+  }
 });
 
 it.effect(

@@ -9,6 +9,11 @@ export type AgentSessionSource = typeof AgentSessionSource.Type;
 export const agentSessionSourceDriver = (source: AgentSessionSource) =>
   ProviderDriverKind.make(source === "omp" ? "acpRegistry" : source);
 
+/** Runs T3 Code records for turns a session ran in its own terminal. No T3 provider runs them. */
+export const AGENT_SESSION_TERMINAL_RUN_PREFIX = "agent-session-import:v2:run:";
+export const isAgentSessionTerminalRunId = (runId: string) =>
+  runId.startsWith(AGENT_SESSION_TERMINAL_RUN_PREFIX);
+
 export const AgentSessionImportSource = Schema.Struct({
   provider: AgentSessionSource,
   providerInstanceId: ProviderInstanceId,

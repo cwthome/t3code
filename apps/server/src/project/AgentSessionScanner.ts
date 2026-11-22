@@ -120,6 +120,8 @@ const TranscriptMessage = Schema.Struct({
   role: Schema.optional(Schema.String),
   content: Schema.optional(Schema.Union([Schema.String, Schema.Array(TranscriptContentBlock)])),
   model: Schema.optional(Schema.String),
+  // omp ends an assistant message with `toolUse` while its turn goes on.
+  stopReason: Schema.optional(Schema.String),
 });
 
 const CodexTurnMetadata = Schema.Struct({
@@ -134,6 +136,8 @@ const TranscriptRecord = Schema.Struct({
   name: Schema.optional(Schema.String),
   // omp names a session in its leading `title` slot and in `title_change` entries.
   title: Schema.optional(Schema.String),
+  // omp forks a session into a new file when another omp process holds it, naming the original.
+  continuationOf: Schema.optional(Schema.String),
   timestamp: Schema.optional(Schema.String),
   cwd: Schema.optional(Schema.String),
   sessionId: Schema.optional(Schema.String),
@@ -225,6 +229,8 @@ export interface AgentSessionThread {
   readonly updatedAt: string;
   readonly messages: ReadonlyArray<AgentSessionThreadMessage>;
   readonly omittedMessageCount: number;
+  /** omp only: the transcript ends mid-turn, waiting on the model or a tool. */
+  readonly inProgress?: boolean;
 }
 
 export type AgentSessionRecentThread =
@@ -249,6 +255,8 @@ export class AgentSessionScanner extends Context.Service<
     ) => Stream.Stream<AgentSessionRecentThread, AgentSessionScanError>;
     /** Re-lists the transcripts on disk; equal results mean no transcript was added or changed. */
     readonly transcriptFingerprint: Effect.Effect<number, AgentSessionScanError>;
+    /** Linux only: whether an `omp` process has the transcript open, as one mid-session does. */
+    readonly isOpenInOmp: (filePath: string) => Effect.Effect<boolean>;
   }
 >()("t3/project/AgentSessionScanner") {}
 
@@ -508,6 +516,16 @@ function isPiConversationRecord(
   );
 }
 
+/** A turn waits on the model after a prompt or tool result, and on a tool after `toolUse`. */
+function ompTurnInProgress(branch: ReadonlyArray<DecodedTranscriptRecord>): boolean {
+  const last = branch.findLast((record) => record.type === "message")?.message;
+  return (
+    last?.role === "user" ||
+    last?.role === "toolResult" ||
+    (last?.role === "assistant" && last.stopReason === "toolUse")
+  );
+}
+
 export function parseAgentSessionTranscript(
   input: AgentSessionTranscriptMetadata & {
     readonly contents: string;
@@ -537,7 +555,10 @@ function parseAgentSessionRecords(
     input.source === "codex"
       ? ""
       : isPiFormat(input.source)
-        ? records.find((record) => record.type === "session")?.id?.trim() || input.fallbackSessionId
+        ? (input.source === "omp" &&
+            records.find((record) => record.type === "session")?.continuationOf?.trim()) ||
+          records.find((record) => record.type === "session")?.id?.trim() ||
+          input.fallbackSessionId
         : (claudeFields.sessionId ?? input.fallbackSessionId);
   // Pi titles a session by its latest session_info on any branch; an empty name clears it.
   const title =
@@ -776,6 +797,7 @@ function parseAgentSessionRecords(
     updatedAt: fallbackTimestamp,
     messages: retainedMessages,
     omittedMessageCount: conversationMessageCount + droppedMessageCount - retainedMessages.length,
+    ...(input.source === "omp" ? { inProgress: ompTurnInProgress(activePiBranch(records)) } : {}),
   };
 }
 
@@ -1363,9 +1385,13 @@ export const make = Effect.gen(function* () {
                     decoded.value.type === "message" &&
                     !isPiConversationRecord(decoded.value)
                   ) {
-                    // Tool output can dwarf the conversation; keep only the tree links.
-                    const { message: _message, ...links } = decoded.value;
-                    records.push(links);
+                    // Tool output can dwarf the conversation; keep only the tree links and role.
+                    const { message, ...links } = decoded.value;
+                    records.push(
+                      message?.role === undefined
+                        ? links
+                        : { ...links, message: { role: message.role } },
+                    );
                   } else {
                     records.push(decoded.value);
                     historyBytes += recordBytes;
@@ -1992,6 +2018,29 @@ export const make = Effect.gen(function* () {
     return collected;
   });
 
+  // shortcut: reads /proc, so other platforms never report a live terminal turn; add lsof-style
+  // checks there if they need it.
+  const isOpenInOmp: AgentSessionScanner["Service"]["isOpenInOmp"] = Effect.fn(
+    "AgentSessionScanner.isOpenInOmp",
+  )(function* (filePath) {
+    if (platform !== "linux") return false;
+    const target = yield* fileSystem.realPath(filePath).pipe(Effect.orElseSucceed(() => filePath));
+    for (const pid of yield* listDirectory("/proc")) {
+      if (!/^\d+$/.test(pid)) continue;
+      const comm = yield* fileSystem
+        .readFileString(`/proc/${pid}/comm`)
+        .pipe(Effect.orElseSucceed(() => ""));
+      if (comm.trim() !== "omp") continue;
+      for (const fd of yield* listDirectory(`/proc/${pid}/fd`)) {
+        const link = yield* fileSystem
+          .readLink(`/proc/${pid}/fd/${fd}`)
+          .pipe(Effect.orElseSucceed(() => ""));
+        if (link === target) return true;
+      }
+    }
+    return false;
+  });
+
   const transcriptFingerprint: AgentSessionScanner["Service"]["transcriptFingerprint"] = Effect.map(
     refreshCandidates(),
     ({ candidates }) =>
@@ -2386,7 +2435,7 @@ export const make = Effect.gen(function* () {
     completedSources = [],
   ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources));
 
-  return AgentSessionScanner.of({ scan, recentThreads, transcriptFingerprint });
+  return AgentSessionScanner.of({ scan, recentThreads, transcriptFingerprint, isOpenInOmp });
 });
 
 export const layer = Layer.effect(AgentSessionScanner, make).pipe(

@@ -115,9 +115,15 @@ After that, T3 Code keeps projects with imported conversations current on its
 own. About once a minute, when a session file changed, it imports conversations
 started or continued outside T3 Code, in every app including mobile. To do it
 right away, select the history button next to the project name at the top of a
-thread. A conversation that grew in its own terminal gets the new messages,
-unless you already sent a message to it in T3 Code. Completed conversations are
-not imported again. You can continue without the remaining history.
+thread. A conversation that grew in its own terminal gets the new messages, also
+after you sent messages to it in T3 Code: once that turn ends, what the terminal
+adds shows up after it. If T3 Code's agent still had the session open, omp saves
+the terminal's turns to a continuation file; T3 Code shows them, but its agent
+keeps working from the session it had and does not see them. While omp is still
+answering in its terminal, the conversation shows as working on Linux, also in
+the mobile app. A message you send it in T3 Code then waits until that turn ends,
+and **Stop** cannot stop the terminal's turn. Completed conversations are not
+imported again. You can continue without the remaining history.
 
 You can start without importing. While an import runs, T3 Code stays on the
 Welcome page. If you quit, open the Welcome page again from **Settings → About**; the

@@ -1690,11 +1690,18 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           ].join("\n"),
           mtimeMs: nowMs - 2 * 24 * 60 * 60 * 1000,
         });
-        // omp writes Pi's format under ~/.omp/agent, led by a title slot without tree links.
+        // omp writes Pi's format under ~/.omp/agent, led by a title slot without tree links. A
+        // session another omp process held continues in a new file that names the original.
         const ompTranscript = (sessionId: string) =>
           [
             encodeTranscriptRecord({ type: "title", v: 1, title: "omp sidebar" }),
-            encodeTranscriptRecord({ type: "session", version: 3, id: sessionId, cwd: workspace }),
+            encodeTranscriptRecord({
+              type: "session",
+              version: 3,
+              id: sessionId,
+              continuationOf: "omp-original",
+              cwd: workspace,
+            }),
             piMessage("o1", null, { role: "user", content: "List omp projects" }),
             piMessage("o2", "o1", {
               role: "assistant",
@@ -1735,7 +1742,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
         expect(threads.map((thread) => thread.providerSessionId)).toEqual([
           "pi-recent",
-          "omp-recent",
+          "omp-original",
           "codex-recent",
           "claude-recent",
           "pi-v1",
@@ -3322,6 +3329,55 @@ describe("parseAgentSessionTranscript", () => {
       else expect(thread?.messages.map((message) => message.text)).toEqual(["First prompt"]);
     },
   );
+
+  it.each([
+    ["a prompt", [{ role: "user", content: "Go" }], true],
+    [
+      "a tool call",
+      [
+        { role: "user", content: "Go" },
+        { role: "assistant", content: [{ type: "text", text: "Looking" }], stopReason: "toolUse" },
+      ],
+      true,
+    ],
+    [
+      "a tool result",
+      [
+        { role: "user", content: "Go" },
+        { role: "assistant", content: [], stopReason: "toolUse" },
+        { role: "toolResult", content: [{ type: "text", text: "ok" }] },
+      ],
+      true,
+    ],
+    [
+      "a finished reply",
+      [
+        { role: "user", content: "Go" },
+        { role: "assistant", content: [{ type: "text", text: "Done" }], stopReason: "stop" },
+      ],
+      false,
+    ],
+  ])("reads an omp transcript ending in %s as in progress=%s", (_, messages, inProgress) => {
+    const thread = AgentSessionScanner.parseAgentSessionTranscript({
+      contents: [
+        encodeTranscriptRecord({ type: "session", version: 3, id: "omp-live", cwd: "/project" }),
+        ...messages.map((message, index) =>
+          encodeTranscriptRecord({
+            type: "message",
+            id: `m${index}`,
+            parentId: index === 0 ? null : `m${index - 1}`,
+            timestamp: "2026-08-24T11:00:00.000Z",
+            message,
+          }),
+        ),
+      ].join("\n"),
+      source: "omp",
+      providerInstanceId: ProviderInstanceId.make("omp"),
+      fallbackSessionId: "unused",
+      lastActiveAtMs: Date.parse("2026-08-24T12:00:00.000Z"),
+    });
+    expect(thread?.inProgress).toBe(inProgress);
+  });
 
   it.each([199, 200, 201, 205])(
     "counts only omitted conversation messages for a %s-message Claude transcript",

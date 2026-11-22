@@ -1,6 +1,7 @@
 import {
   type ChatAttachment,
   CommandId,
+  isAgentSessionTerminalRunId,
   type OrchestrationV2Command,
   OrchestrationV2ProviderCapabilities,
   type OrchestrationV2GoalCommand,
@@ -127,6 +128,13 @@ export function resolveMessageDispatchIntent(
   deliveryIntent?: "auto" | "steer" | "restart",
 ): MessageDispatchMode {
   const mode = resolveDeliveryIntent(projection, requestedMode, deliveryIntent);
+  // A turn running in the session's own terminal has nothing here to steer or restart.
+  if (
+    (mode.type === "steer_active" || mode.type === "restart_active") &&
+    isAgentSessionTerminalRunId(mode.targetRunId)
+  ) {
+    return { type: "queue_after_active" };
+  }
   if (mode.type !== "steer_active") return mode;
   // Compaction and sign-out cannot accept steers; queue follow-ups.
   const target = projection.runs.find((run) => run.id === mode.targetRunId);
