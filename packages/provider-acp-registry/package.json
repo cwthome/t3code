@@ -26,6 +26,10 @@
     "./server/AcpRegistryRuntimeCoordinator": {
       "types": "./src/server/AcpRegistryRuntimeCoordinator.ts",
       "import": "./src/server/AcpRegistryRuntimeCoordinator.ts"
+    },
+    "./server/ompAcp": {
+      "types": "./src/server/ompAcp.ts",
+      "import": "./src/server/ompAcp.ts"
     }
   },
   "scripts": {

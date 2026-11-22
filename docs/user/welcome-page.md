@@ -118,17 +118,16 @@ right away, select the history button next to the project name at the top of a
 thread. A conversation that grew in its own terminal gets the new messages, also
 after you sent messages to it in T3 Code: once that turn ends, what the terminal
 adds shows up after it. omp lets one process write to a session at a time, so
-take turns: quit omp in the terminal before you send the conversation a message
-in T3 Code, and wait about 30 seconds after T3 Code's turn ends before you run
-`omp --resume` there. On Linux, a message sent while omp still has the session
-open in a terminal fails and asks you to quit omp first. If you resume in the
-terminal sooner, omp saves the terminal's turns to a continuation file; T3 Code
-shows them, but its agent keeps working from the session it had and does not see
-them. While omp is still answering in its terminal, or waiting there for a
-background job it started, the conversation shows as working on Linux, also in
-the mobile app. A message you send it in T3 Code then
-waits until that turn ends, and still fails if omp is open in the terminal then.
-**Stop** cannot stop the terminal's turn.
+the two take turns. On Linux, when you send the conversation a message in T3
+Code while omp has it open in a terminal between turns, T3 Code quits that omp
+(as `/exit` would, keeping any unsent draft) and continues the same session; run
+`omp --resume` there later to pick it up. Wait about 30 seconds after T3 Code's
+turn ends before you do. If you resume sooner, omp saves the terminal's turns to
+a continuation file; T3 Code shows them, but its agent keeps working from the
+session it had and does not see them. While omp is still answering in its
+terminal, or waiting there for a background job it started, the conversation
+shows as working on Linux, also in the mobile app. A message you send it in T3
+Code then waits until that turn ends. **Stop** cannot stop the terminal's turn.
 Completed conversations are not imported again. You can continue without the
 remaining history.
 

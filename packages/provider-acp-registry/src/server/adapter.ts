@@ -11,7 +11,7 @@ import {
 } from "./devinAcp.ts";
 import { extractDroidElicitationForm } from "./droidAcp.ts";
 import { makeKimiPromptOutcomeWatch } from "./kimiAcp.ts";
-import { extractOmpElicitationForm, findTerminalOmpHolder } from "./ompAcp.ts";
+import { extractOmpElicitationForm, releaseTerminalOmp } from "./ompAcp.ts";
 import { extractOpenCodeElicitationForm } from "./opencodeAcp.ts";
 import {
   copilotClientCapabilitiesMeta,
@@ -433,15 +433,17 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           const holder =
             sessionId == null
               ? undefined
-              : yield* findTerminalOmpHolder(sessionId, process.pid).pipe(
+              : yield* releaseTerminalOmp(sessionId, process.pid).pipe(
                   Effect.provideService(FileSystem.FileSystem, fileSystem),
                 );
           if (holder !== undefined) {
             return yield* new ProviderAdapter.ProviderAdapterThreadInUseError({
               driver: ACP_REGISTRY_PROVIDER,
               providerThreadId: resume.providerThread.id,
-              detail: `This omp session is open in a terminal (pid ${holder}). omp lets one process write to a session at a time. Quit omp there, then send your message again.`,
-              cause: `omp pid ${holder} holds session ${sessionId}`,
+              detail: holder.working
+                ? `omp is still working on this session in a terminal (pid ${holder.pid}). omp lets one process write to a session at a time. Send your message again once that turn ends; T3 Code then closes the terminal omp and continues here.`
+                : `omp in a terminal (pid ${holder.pid}) did not exit after T3 Code asked it to. Quit omp there, then send your message again.`,
+              cause: `omp pid ${holder.pid} holds session ${sessionId}`,
             });
           }
           return yield* runtime.resumeThread(resume);

@@ -46,6 +46,7 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import { AcpRegistrySettings, isLocalOmp } from "@t3tools/provider-acp-registry/settings";
+import { ompTurnInProgress } from "@t3tools/provider-acp-registry/server/ompAcp";
 import * as ServerSettings from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import {
@@ -530,37 +531,6 @@ function isPiConversationRecord(
   return (
     record.type === "message" &&
     (record.message?.role === "user" || record.message?.role === "assistant")
-  );
-}
-
-/**
- * A turn waits on the model after a prompt, tool result or delivered job result, on a tool after
- * `toolUse`, and on a job it backgrounded until that job's result arrives.
- */
-function ompTurnInProgress(branch: ReadonlyArray<DecodedTranscriptRecord>): boolean {
-  const turnStart = branch.findLastIndex(
-    (record) => record.type === "message" && record.message?.role === "user",
-  );
-  const pendingJobs = new Set<string>();
-  for (const record of branch.slice(turnStart + 1)) {
-    const started = record.message?.details?.async;
-    if (started?.state === "running" && started.jobId !== undefined) {
-      pendingJobs.add(started.jobId);
-    }
-    if (record.customType !== "async-result") continue;
-    for (const job of record.details?.jobs ?? []) {
-      if (job.jobId !== undefined) pendingJobs.delete(job.jobId);
-    }
-  }
-  if (pendingJobs.size > 0) return true;
-  const last = branch.findLast(
-    (record) => record.type === "message" || record.customType === "async-result",
-  );
-  if (last?.customType === "async-result") return true;
-  return (
-    last?.message?.role === "user" ||
-    last?.message?.role === "toolResult" ||
-    (last?.message?.role === "assistant" && last.message.stopReason === "toolUse")
   );
 }
 
