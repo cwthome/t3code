@@ -3357,19 +3357,75 @@ describe("parseAgentSessionTranscript", () => {
       ],
       false,
     ],
+    [
+      "a reply waiting on its background job",
+      [
+        { role: "user", content: "Go" },
+        { role: "assistant", content: [], stopReason: "toolUse" },
+        {
+          role: "toolResult",
+          content: [{ type: "text", text: "Backgrounded as job bg_4" }],
+          details: { async: { state: "running", jobId: "bg_4", type: "bash" } },
+        },
+        { role: "assistant", content: [{ type: "text", text: "Waiting" }], stopReason: "stop" },
+      ],
+      true,
+    ],
+    [
+      "a delivered background job result",
+      [
+        { role: "user", content: "Go" },
+        {
+          role: "toolResult",
+          content: [],
+          details: { async: { state: "running", jobId: "bg_4", type: "bash" } },
+        },
+        { role: "assistant", content: [{ type: "text", text: "Waiting" }], stopReason: "stop" },
+        {
+          type: "custom_message",
+          customType: "async-result",
+          content: "<system-notice>\nBackground job bg_4 has completed.",
+          details: { jobs: [{ jobId: "bg_4", status: "completed" }] },
+        },
+      ],
+      true,
+    ],
+    [
+      "a reply after its background job result",
+      [
+        { role: "user", content: "Go" },
+        {
+          role: "toolResult",
+          content: [],
+          details: { async: { state: "running", jobId: "bg_4", type: "bash" } },
+        },
+        {
+          type: "custom_message",
+          customType: "async-result",
+          content: "<system-notice>\nBackground job bg_4 has completed.",
+          details: { jobs: [{ jobId: "bg_4", status: "completed" }] },
+        },
+        { role: "assistant", content: [{ type: "text", text: "Done" }], stopReason: "stop" },
+      ],
+      false,
+    ],
   ])("reads an omp transcript ending in %s as in progress=%s", (_, messages, inProgress) => {
     const thread = AgentSessionScanner.parseAgentSessionTranscript({
       contents: [
         encodeTranscriptRecord({ type: "session", version: 3, id: "omp-live", cwd: "/project" }),
-        ...messages.map((message, index) =>
-          encodeTranscriptRecord({
-            type: "message",
-            id: `m${index}`,
-            parentId: index === 0 ? null : `m${index - 1}`,
-            timestamp: "2026-08-24T11:00:00.000Z",
-            message,
-          }),
-        ),
+        ...messages.map((entry, index) => {
+          const links = { id: `m${index}`, parentId: index === 0 ? null : `m${index - 1}` };
+          return encodeTranscriptRecord(
+            "type" in entry
+              ? { ...entry, ...links }
+              : {
+                  type: "message",
+                  ...links,
+                  timestamp: "2026-08-24T11:00:00.000Z",
+                  message: entry,
+                },
+          );
+        }),
       ].join("\n"),
       source: "omp",
       providerInstanceId: ProviderInstanceId.make("omp"),

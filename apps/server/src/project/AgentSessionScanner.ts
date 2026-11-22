@@ -116,12 +116,27 @@ const TranscriptContentBlock = Schema.Struct({
   text: Schema.optional(Schema.String),
 });
 
+// omp backgrounds a tool as a job (`async` on its tool result) and delivers the job's result
+// later in an `async-result` entry listing its `jobs`.
+const OmpJobDetails = Schema.NullOr(
+  Schema.Struct({
+    async: Schema.optional(
+      Schema.Struct({
+        state: Schema.optional(Schema.String),
+        jobId: Schema.optional(Schema.String),
+      }),
+    ),
+    jobs: Schema.optional(Schema.Array(Schema.Struct({ jobId: Schema.optional(Schema.String) }))),
+  }),
+);
+
 const TranscriptMessage = Schema.Struct({
   role: Schema.optional(Schema.String),
   content: Schema.optional(Schema.Union([Schema.String, Schema.Array(TranscriptContentBlock)])),
   model: Schema.optional(Schema.String),
   // omp ends an assistant message with `toolUse` while its turn goes on.
   stopReason: Schema.optional(Schema.String),
+  details: Schema.optional(OmpJobDetails),
 });
 
 const CodexTurnMetadata = Schema.Struct({
@@ -138,6 +153,8 @@ const TranscriptRecord = Schema.Struct({
   title: Schema.optional(Schema.String),
   // omp forks a session into a new file when another omp process holds it, naming the original.
   continuationOf: Schema.optional(Schema.String),
+  customType: Schema.optional(Schema.String),
+  details: Schema.optional(OmpJobDetails),
   timestamp: Schema.optional(Schema.String),
   cwd: Schema.optional(Schema.String),
   sessionId: Schema.optional(Schema.String),
@@ -516,13 +533,34 @@ function isPiConversationRecord(
   );
 }
 
-/** A turn waits on the model after a prompt or tool result, and on a tool after `toolUse`. */
+/**
+ * A turn waits on the model after a prompt, tool result or delivered job result, on a tool after
+ * `toolUse`, and on a job it backgrounded until that job's result arrives.
+ */
 function ompTurnInProgress(branch: ReadonlyArray<DecodedTranscriptRecord>): boolean {
-  const last = branch.findLast((record) => record.type === "message")?.message;
+  const turnStart = branch.findLastIndex(
+    (record) => record.type === "message" && record.message?.role === "user",
+  );
+  const pendingJobs = new Set<string>();
+  for (const record of branch.slice(turnStart + 1)) {
+    const started = record.message?.details?.async;
+    if (started?.state === "running" && started.jobId !== undefined) {
+      pendingJobs.add(started.jobId);
+    }
+    if (record.customType !== "async-result") continue;
+    for (const job of record.details?.jobs ?? []) {
+      if (job.jobId !== undefined) pendingJobs.delete(job.jobId);
+    }
+  }
+  if (pendingJobs.size > 0) return true;
+  const last = branch.findLast(
+    (record) => record.type === "message" || record.customType === "async-result",
+  );
+  if (last?.customType === "async-result") return true;
   return (
-    last?.role === "user" ||
-    last?.role === "toolResult" ||
-    (last?.role === "assistant" && last.stopReason === "toolUse")
+    last?.message?.role === "user" ||
+    last?.message?.role === "toolResult" ||
+    (last?.message?.role === "assistant" && last.message.stopReason === "toolUse")
   );
 }
 

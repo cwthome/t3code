@@ -124,8 +124,9 @@ in T3 Code, and wait about 30 seconds after T3 Code's turn ends before you run
 open in a terminal fails and asks you to quit omp first. If you resume in the
 terminal sooner, omp saves the terminal's turns to a continuation file; T3 Code
 shows them, but its agent keeps working from the session it had and does not see
-them. While omp is still answering in its terminal, the conversation shows as
-working on Linux, also in the mobile app. A message you send it in T3 Code then
+them. While omp is still answering in its terminal, or waiting there for a
+background job it started, the conversation shows as working on Linux, also in
+the mobile app. A message you send it in T3 Code then
 waits until that turn ends, and still fails if omp is open in the terminal then.
 **Stop** cannot stop the terminal's turn.
 Completed conversations are not imported again. You can continue without the
