@@ -3409,6 +3409,38 @@ describe("parseAgentSessionTranscript", () => {
       ],
       false,
     ],
+    [
+      "an aborted reply whose background job still runs",
+      [
+        { role: "user", content: "Go" },
+        {
+          role: "toolResult",
+          content: [],
+          details: { async: { state: "running", jobId: "bg_1", type: "bash" } },
+        },
+        { role: "assistant", content: [], stopReason: "aborted" },
+      ],
+      true,
+    ],
+    [
+      "a job result delivered after the reply was aborted",
+      [
+        { role: "user", content: "Go" },
+        {
+          role: "toolResult",
+          content: [],
+          details: { async: { state: "running", jobId: "bg_1", type: "bash" } },
+        },
+        { role: "assistant", content: [], stopReason: "aborted" },
+        {
+          type: "custom_message",
+          customType: "async-result",
+          content: "<system-notice>\nBackground job bg_1 has completed.",
+          details: { jobs: [{ jobId: "bg_1", status: "completed" }] },
+        },
+      ],
+      false,
+    ],
   ])("reads an omp transcript ending in %s as in progress=%s", (_, messages, inProgress) => {
     const thread = AgentSessionScanner.parseAgentSessionTranscript({
       contents: [

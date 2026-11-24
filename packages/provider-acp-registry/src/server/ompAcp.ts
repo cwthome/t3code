@@ -27,19 +27,22 @@ export interface OmpTurnEntry {
 
 /**
  * A turn waits on the model after a prompt, tool result or delivered job result, on a tool after
- * `toolUse`, and on a job it backgrounded (`details.async` on the tool result) until an
- * `async-result` entry lists that job in `details.jobs`.
+ * `toolUse`, and on a job it started (`details.async`) until an `async-result` lists it. Esc
+ * (`aborted`) leaves its jobs running; omp records their late result without answering it.
  */
 export function ompTurnInProgress(branch: ReadonlyArray<OmpTurnEntry>): boolean {
   const turnStart = branch.findLastIndex(
     (record) => record.type === "message" && record.message?.role === "user",
   );
   const pendingJobs = new Set<string>();
+  let stopped = false;
   for (const record of branch.slice(turnStart + 1)) {
     const started = record.message?.details?.async;
     if (started?.state === "running" && started.jobId !== undefined) {
       pendingJobs.add(started.jobId);
     }
+    const stopReason = record.message?.stopReason;
+    if (stopReason === "aborted" || stopReason === "error") stopped = true;
     if (record.customType !== "async-result") continue;
     for (const job of record.details?.jobs ?? []) {
       if (job.jobId !== undefined) pendingJobs.delete(job.jobId);
@@ -49,7 +52,7 @@ export function ompTurnInProgress(branch: ReadonlyArray<OmpTurnEntry>): boolean 
   const last = branch.findLast(
     (record) => record.type === "message" || record.customType === "async-result",
   );
-  if (last?.customType === "async-result") return true;
+  if (last?.customType === "async-result") return !stopped;
   return (
     last?.message?.role === "user" ||
     last?.message?.role === "toolResult" ||

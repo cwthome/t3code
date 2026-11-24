@@ -441,7 +441,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
               driver: ACP_REGISTRY_PROVIDER,
               providerThreadId: resume.providerThread.id,
               detail: holder.working
-                ? `omp is still working on this session in a terminal (pid ${holder.pid}). omp lets one process write to a session at a time. Send your message again once that turn ends; T3 Code then closes the terminal omp and continues here.`
+                ? `omp is still working on this session in a terminal (pid ${holder.pid}). omp lets one process write to a session at a time. To talk now, send /side to start a side chat from this conversation. Or send your message again once that turn ends; T3 Code then closes the terminal omp and continues here.`
                 : `omp in a terminal (pid ${holder.pid}) did not exit after T3 Code asked it to. Quit omp there, then send your message again.`,
               cause: `omp pid ${holder.pid} holds session ${sessionId}`,
             });

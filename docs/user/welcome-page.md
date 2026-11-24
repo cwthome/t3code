@@ -127,7 +127,10 @@ a continuation file; T3 Code shows them, but its agent keeps working from the
 session it had and does not see them. While omp is still answering in its
 terminal, or waiting there for a background job it started, the conversation
 shows as working on Linux, also in the mobile app. A message you send it in T3
-Code then waits until that turn ends. **Stop** cannot stop the terminal's turn.
+Code then waits until that turn ends. To talk now without interrupting the
+terminal, send `/side`: the side chat starts from the conversation, including
+what the terminal has added so far, in its own omp session. **Stop** cannot
+stop the terminal's turn.
 Completed conversations are not imported again. You can continue without the
 remaining history.
 
