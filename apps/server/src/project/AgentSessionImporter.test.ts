@@ -286,6 +286,7 @@ const makeImporter = Effect.fn(function* (
   const importer = Context.get(context, AgentSessionImporter.AgentSessionImporter);
   return {
     run: importer.importRecentAgentThreads({ projectId }),
+    sync: importer.syncImportedProjects(),
     importNativeHistory: importer.importNativeHistory,
     published,
   };
@@ -563,6 +564,24 @@ it.effect("counts only new threads when re-importing cached and recovered transc
     ).toMatchObject({
       runtimePayload: { importedTranscripts: [recovered.source, duplicate] },
     });
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("files threads auto-sync finds as active, a first import's as settled", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const first = candidate(CODEX_MODEL_SELECTION, "first");
+    const candidates: Array<AgentSessionScanner.AgentSessionRecentThread> = [first];
+    const importer = yield* makeImporter(candidates);
+    yield* importer.run;
+    const later = candidate(CODEX_MODEL_SELECTION, "later");
+    candidates.splice(0, 1, { _tag: "AlreadyImported", source: first.source }, later);
+    yield* importer.sync;
+
+    const firstThread = yield* projections.getThreadRecords(importId(first), []);
+    const laterThread = yield* projections.getThreadRecords(importId(later), []);
+    expect(firstThread.thread.settledOverride).toBe("settled");
+    expect(laterThread.thread.settledOverride).toBeNull();
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 

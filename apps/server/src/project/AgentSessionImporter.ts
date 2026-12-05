@@ -482,6 +482,9 @@ const make = Effect.gen(function* () {
     );
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
+    // Auto-sync finds sessions started since its last pass, so they join the active list; a first
+    // import brings up to a month of history and stays settled.
+    newThreadsActive = false,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-projects", cause })),
@@ -721,9 +724,9 @@ const make = Effect.gen(function* () {
             createdAt,
             updatedAt,
             archivedAt: null,
-            settledOverride: "settled",
-            settledAt: updatedAt,
-            unsettledAt: null,
+            settledOverride: newThreadsActive ? null : "settled",
+            settledAt: newThreadsActive ? null : updatedAt,
+            unsettledAt: newThreadsActive ? updatedAt : null,
             snoozedUntil: null,
             snoozedAt: null,
             pinnedAt: null,
@@ -950,7 +953,7 @@ const make = Effect.gen(function* () {
       if (projectId !== null) projectIds.add(projectId);
     }
     for (const projectId of projectIds) {
-      yield* importRecentAgentThreads({ projectId }).pipe(
+      yield* importRecentAgentThreads({ projectId }, true).pipe(
         Effect.catch((cause) =>
           Effect.logWarning("Could not sync agent sessions", { projectId, cause }),
         ),
