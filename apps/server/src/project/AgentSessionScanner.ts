@@ -641,6 +641,10 @@ function parseAgentSessionRecords(
     }
     finishCodexTurn();
   }
+  // omp records a `/skill:` command as a skill-prompt entry, not a user message, so a session
+  // started that way has no user message. It is still a conversation; its messages stay as they
+  // were so threads imported before keep matching their transcript.
+  let hasOmpSkillPrompt = false;
 
   let conversationMessageCount = 0;
   const retainMessage = (
@@ -680,6 +684,10 @@ function parseAgentSessionRecords(
   for (const record of isPiFormat(input.source) ? activePiBranch(records) : records) {
     recordIndex += 1;
     if (isPiFormat(input.source)) {
+      if (record.type === "custom_message" && record.customType === "skill-prompt") {
+        hasOmpSkillPrompt = true;
+        continue;
+      }
       if (!isPiConversationRecord(record)) continue;
       const text = extractText(record.message.content);
       if (text.length === 0) continue;
@@ -777,7 +785,7 @@ function parseAgentSessionRecords(
   );
   if (
     providerSessionId.trim().length === 0 ||
-    firstUserMessage === undefined ||
+    (firstUserMessage === undefined && !hasOmpSkillPrompt) ||
     // A Claude session of bare commands such as `/clear` that no reply followed did nothing.
     (input.source === "claudeAgent" && derivedTitle === undefined && !hasAssistantMessage) ||
     // Nor did one whose only replies are Claude Code's own errors.
@@ -788,11 +796,14 @@ function parseAgentSessionRecords(
   ) {
     return null;
   }
-  const firstUserMessageRetained = messages.includes(firstUserMessage);
-  const { codexResponseUser: _codexResponseUser, ...visibleFirstUserMessage } = firstUserMessage;
-  const retainedMessages = firstUserMessageRetained
-    ? visibleMessages
-    : [visibleFirstUserMessage, ...visibleMessages.slice(-(MAX_IMPORTED_MESSAGES - 1))];
+  let retainedMessages = visibleMessages;
+  if (firstUserMessage !== undefined && !messages.includes(firstUserMessage)) {
+    const { codexResponseUser: _codexResponseUser, ...visibleFirstUserMessage } = firstUserMessage;
+    retainedMessages = [
+      visibleFirstUserMessage,
+      ...visibleMessages.slice(-(MAX_IMPORTED_MESSAGES - 1)),
+    ];
+  }
 
   return {
     source: input.source,

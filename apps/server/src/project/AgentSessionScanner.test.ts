@@ -3467,6 +3467,35 @@ describe("parseAgentSessionTranscript", () => {
     expect(thread?.inProgress).toBe(inProgress);
   });
 
+  it("imports an omp session started by a /skill: command", () => {
+    const thread = AgentSessionScanner.parseAgentSessionTranscript({
+      contents: [
+        encodeTranscriptRecord({ type: "title", title: "Trending" }),
+        encodeTranscriptRecord({ type: "session", version: 3, id: "omp-skill", cwd: "/project" }),
+        encodeTranscriptRecord({
+          type: "custom_message",
+          customType: "skill-prompt",
+          id: "m0",
+          parentId: null,
+          content: "[IMPORTANT: User invoked the skill]",
+        }),
+        encodeTranscriptRecord({
+          type: "message",
+          id: "m1",
+          parentId: "m0",
+          timestamp: "2026-08-24T11:00:00.000Z",
+          message: { role: "assistant", content: "Here is the list", stopReason: "stop" },
+        }),
+      ].join("\n"),
+      source: "omp",
+      providerInstanceId: ProviderInstanceId.make("omp"),
+      fallbackSessionId: "unused",
+      lastActiveAtMs: Date.parse("2026-08-24T12:00:00.000Z"),
+    });
+    expect(thread).toMatchObject({ providerSessionId: "omp-skill", title: "Trending" });
+    expect(thread?.messages.map((message) => message.text)).toEqual(["Here is the list"]);
+  });
+
   it.each([199, 200, 201, 205])(
     "counts only omitted conversation messages for a %s-message Claude transcript",
     (count) => {
