@@ -526,6 +526,51 @@ await import(pathToFileURL(agentPath).href);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it.live("keeps omp probe sessions in a temporary directory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "acp-probe-omp-" });
+      const launcher = NodePath.join(directory, "omp-fixture.mjs");
+      const launchLog = NodePath.join(directory, "launch.json");
+      yield* fs.writeFileString(
+        launcher,
+        `
+import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const [,, agentPath, logPath, ...args] = process.argv;
+writeFileSync(logPath, JSON.stringify(args));
+await import(pathToFileURL(agentPath).href);
+`,
+      );
+      const catalog = AcpRegistrySupport.AcpRegistryCatalog.of({
+        search: () => Effect.die("unused search"),
+        prepare: () => Effect.die("unused prepare"),
+        inspect: () => Effect.die("unused inspect"),
+        uninstallManagedBinary: () => Effect.die("unused uninstall"),
+        resolve: () =>
+          Effect.succeed({
+            distribution: "local",
+            spawn: { command: process.execPath, args: [launcher, mockAgentPath, launchLog, "acp"] },
+          }),
+      });
+      const result = yield* probeAcpRegistryConfiguration({
+        instanceId,
+        settings: decodeSettings({
+          source: "local",
+          commandPath: "/home/me/.bun/bin/omp",
+          commandArgs: ["acp"],
+        }),
+        cwd: directory,
+        environment: process.env,
+      }).pipe(Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog));
+      expect(result.probe.ready).toBe(true);
+
+      const args: ReadonlyArray<string> = JSON.parse(yield* fs.readFileString(launchLog));
+      expect(args).toEqual(["acp", "--session-dir", expect.any(String)]);
+      expect(yield* fs.exists(args[2]!)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it("distinguishes authentication failures from generic probe failures", () => {
     const advertised = normalizeAcpRegistryAuthMethods([
       { id: "grok-login", name: "Log in with Grok" },

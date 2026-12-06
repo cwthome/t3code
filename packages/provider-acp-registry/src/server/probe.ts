@@ -392,36 +392,44 @@ export type AcpRegistryConfigurationProbe<Requirements = never> = (
   input: AcpRegistryConfigurationProbeInput,
 ) => Effect.Effect<AcpRegistryConfigurationProbeResult, AcpRegistryOperationError, Requirements>;
 
-const isolateDeepSeekProbeHistory = Effect.fn("AcpRegistryProbe.isolateDeepSeekProbeHistory")(
-  function* (commandPath: string, spawn: AcpSessionRuntime.AcpSpawnInput) {
-    const executable = (commandPath || spawn.command).split(/[\\/]/u).at(-1) ?? "";
-    if (!/^dsh(?:\.cmd|\.exe)?$/iu.test(executable)) return spawn;
-
-    const argumentSeparator = spawn.args.indexOf("--");
-    const launcherArgs =
-      argumentSeparator === -1 ? spawn.args : spawn.args.slice(0, argumentSeparator);
-    const usesAcpProfile =
-      launcherArgs[0] === "acp" ||
-      launcherArgs.includes("--profile=acp") ||
-      launcherArgs.some((arg, index) => arg === "--profile" && launcherArgs[index + 1] === "acp");
-    if (!usesAcpProfile) return spawn;
-
-    // DeepSeek persists session/new before any prompt and does not advertise session/delete.
+const isolateProbeHistory = Effect.fn("AcpRegistryProbe.isolateProbeHistory")(function* (
+  commandPath: string,
+  spawn: AcpSessionRuntime.AcpSpawnInput,
+) {
+  const executable = (commandPath || spawn.command).split(/[\\/]/u).at(-1) ?? "";
+  // omp writes a session file on session/new and does not advertise session/delete, so every
+  // probe would leave an empty session in its history.
+  if (/^omp(?:\.cmd|\.exe)?$/iu.test(executable) && spawn.args.includes("acp")) {
     const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dsh-acp-probe-" });
-    const patchPath = path.join(directory, "probe.json");
-    const patch = yield* encodeJson([
-      { id: "session-persistence-jsonl", config: { root: path.join(directory, "sessions") } },
-      { id: "session-projection-cache", disabled: true },
-    ]);
-    yield* fs.writeFileString(patchPath, patch);
-    return {
-      ...spawn,
-      args: [...launcherArgs, "--patch", patchPath, ...spawn.args.slice(launcherArgs.length)],
-    };
-  },
-);
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-acp-probe-" });
+    return { ...spawn, args: [...spawn.args, "--session-dir", directory] };
+  }
+  if (!/^dsh(?:\.cmd|\.exe)?$/iu.test(executable)) return spawn;
+
+  const argumentSeparator = spawn.args.indexOf("--");
+  const launcherArgs =
+    argumentSeparator === -1 ? spawn.args : spawn.args.slice(0, argumentSeparator);
+  const usesAcpProfile =
+    launcherArgs[0] === "acp" ||
+    launcherArgs.includes("--profile=acp") ||
+    launcherArgs.some((arg, index) => arg === "--profile" && launcherArgs[index + 1] === "acp");
+  if (!usesAcpProfile) return spawn;
+
+  // DeepSeek persists session/new before any prompt and does not advertise session/delete.
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dsh-acp-probe-" });
+  const patchPath = path.join(directory, "probe.json");
+  const patch = yield* encodeJson([
+    { id: "session-persistence-jsonl", config: { root: path.join(directory, "sessions") } },
+    { id: "session-projection-cache", disabled: true },
+  ]);
+  yield* fs.writeFileString(patchPath, patch);
+  return {
+    ...spawn,
+    args: [...launcherArgs, "--patch", patchPath, ...spawn.args.slice(launcherArgs.length)],
+  };
+});
 
 export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeConfiguration")(
   function* (
@@ -450,15 +458,12 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
       const resolved = yield* catalog
         .resolve(input.settings, input.cwd, input.environment)
         .pipe(Effect.mapError(AcpRegistrySupport.toAcpRegistryOperationError));
-      const spawn = yield* isolateDeepSeekProbeHistory(
-        input.settings.commandPath,
-        resolved.spawn,
-      ).pipe(
+      const spawn = yield* isolateProbeHistory(input.settings.commandPath, resolved.spawn).pipe(
         Effect.mapError(
           (cause) =>
             new AcpRegistryOperationError({
               reason: "probe_failed",
-              message: "Could not prepare temporary history for the DeepSeek Harness probe.",
+              message: "Could not prepare temporary history for the provider probe.",
               cause,
             }),
         ),
